@@ -63,6 +63,32 @@ describe('ChatController inbound receipt security + consistency', () => {
     expect(ctrl.offlineQueue.applyReceipt).not.toHaveBeenCalled();
   });
 
+  test('ACK does not mark delivered when only an online-subset recipient acked', async () => {
+    const msg = {
+      id: 'm-subset',
+      channelId: 'ch-1',
+      senderId: 'me',
+      status: 'sent',
+      recipientPeerIds: ['alice', 'bob'],
+      statusRecipientPeerIds: ['alice'],
+      ackedBy: [],
+      ackedAt: {},
+      readBy: [],
+      readAt: {},
+    };
+    const ctrl = makeReceiptController(msg);
+
+    await ctrl.transport.onMessage('alice', { type: 'ack', channelId: 'ch-1', messageId: 'm-subset' });
+
+    expect(msg.ackedBy).toEqual(['alice']);
+    expect(msg.status).toBe('sent');
+    expect(ctrl.ui.updateMessageStatus).toHaveBeenCalledWith(
+      'm-subset',
+      'sent',
+      expect.objectContaining({ acked: 1, total: 2 }),
+    );
+  });
+
   test('read implies delivered (upserts ack markers)', async () => {
     const msg = {
       id: 'm1',

@@ -221,7 +221,7 @@ describe('Security - Hash Chain Attacks', () => {
     // The forked chain has a broken hash: msg2's content changed but
     // if anyone has the original msg2's hash, the fork is detected
     const forkedChain = [validChain[0], forked];
-    await chain.verifyFullChain(forkedChain.map(m => ({ 
+    await chain.verifyFullChain(forkedChain.map(m => ({
       id: m.id, channelId: m.channelId, senderId: m.senderId,
       timestamp: m.timestamp, content: m.content, type: m.type, prevHash: m.prevHash,
     })));
@@ -354,6 +354,26 @@ describe('Security - Handshake Key Verification (DEP-003)', () => {
   test('matching keys → accepted regardless of key length', () => {
     const shortKey = 'abc123';
     expect(verifyHandshakeKey(shortKey, shortKey)).toEqual({ ok: true });
+  });
+
+  test('matching JWK keys with different JSON property order → accepted', () => {
+    const jwkA = btoa(JSON.stringify({
+      crv: 'P-256',
+      ext: true,
+      key_ops: ['verify'],
+      kty: 'EC',
+      x: 'abc',
+      y: 'def',
+    }));
+    const jwkB = btoa(JSON.stringify({
+      key_ops: ['verify'],
+      ext: true,
+      kty: 'EC',
+      x: 'abc',
+      y: 'def',
+      crv: 'P-256',
+    }));
+    expect(verifyHandshakeKey(jwkA, jwkB)).toEqual({ ok: true });
   });
 
   // ── Mismatch / MITM cases ────────────────────────────────────────────────

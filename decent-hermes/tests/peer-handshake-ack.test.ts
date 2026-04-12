@@ -184,4 +184,62 @@ describe('DecentChatNodePeer handshake send (no ack round-trip)', () => {
 
     peer.destroy();
   });
+
+  test('early disconnect before session establishment clears handshake cooldown so reconnect can retry', async () => {
+    // Regression for the browser invite-join failure:
+    // - bridge sends a handshake immediately after onConnect
+    // - transport/datachannel drops before a protocol session exists
+    // - reconnect happens within the normal 60s cooldown window
+    // - if the cooldown is preserved, the reconnect skips handshake entirely and
+    //   the joining browser gets stuck / drops the workspace
+    //
+    // Desired behavior: if we disconnect very shortly after sending a handshake
+    // AND no protocol session was ever established, clear the cooldown so the
+    // next reconnect can send a fresh handshake.
+    const { DecentChatNodePeer } = await import(`../src/peer/DecentChatNodePeer.js?real=${Date.now()}`);
+    const dataDir = mkdtempSync(join(tmpdir(), 'decent-hermes-handshake-recover-'));
+    tempDirs.push(dataDir);
+
+    const info = mock((_line: string) => {});
+    const peer = new DecentChatNodePeer({
+      account: makeAccount(dataDir),
+      onIncomingMessage: async () => {},
+      onReply: () => {},
+      log: {
+        info,
+        debug: () => {},
+        warn: () => {},
+        error: () => {},
+      },
+    });
+
+    const handshakeCalls: string[] = [];
+    (peer as any).sendHandshake = async (peerId: string) => {
+      handshakeCalls.push(peerId);
+    };
+    (peer as any).clearPeerMaintenanceFailure = () => {};
+    (peer as any).resumePeerSession = async () => {};
+    (peer as any).requestSyncForPeer = () => {};
+    (peer as any).flushOfflineQueue = async () => {};
+    (peer as any).flushPendingReadReceipts = async () => {};
+    (peer as any).sendManifestSummary = () => {};
+    (peer as any).requestCustodyRecovery = () => {};
+    (peer as any).messageProtocol = { clearSharedSecret: () => {} };
+
+    // First connect: cooldown exists because we just tried a handshake.
+    (peer as any).hasProtocolSession = () => false;
+    (peer as any).connectHandshakeAtByPeer.set('peer-remote', Date.now() - 1_000);
+
+    // Simulate the transport disconnecting before session establishment.
+    (peer as any).handlePeerDisconnect('peer-remote');
+
+    // Reconnect should now be allowed to send a fresh handshake immediately.
+    await (peer as any).handlePeerConnect('peer-remote');
+
+    expect(handshakeCalls).toEqual(['peer-remote']);
+    const infoLines = info.mock.calls.map(([line]) => String(line));
+    expect(infoLines.some((line) => line.includes('clearing handshake cooldown'))).toBeTrue();
+
+    peer.destroy();
+  });
 });

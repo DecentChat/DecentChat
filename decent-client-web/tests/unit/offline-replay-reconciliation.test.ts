@@ -37,6 +37,67 @@ function makeBaseController(): any {
 }
 
 describe('ChatController offline replay reconciliation', () => {
+  test('message-sync replay does not auto-mark my outgoing messages as delivered', async () => {
+    const ctrl = makeBaseController();
+    const channelMessages: any[] = [];
+    const byChannel = new Map<string, any[]>([['ch-1', channelMessages]]);
+
+    ctrl.workspaceManager = {
+      getWorkspace: mock(() => ({
+        id: 'ws-1',
+        members: [{ peerId: 'peer-a' }, { peerId: 'me' }],
+        channels: [{ id: 'ch-1' }],
+      })),
+      getAllWorkspaces: mock(() => []),
+    };
+
+    ctrl.messageStore = {
+      getMessages: mock((channelId: string) => byChannel.get(channelId) || []),
+      bulkAdd: mock((items: any[]) => {
+        for (const item of items) {
+          const list = byChannel.get(item.channelId) || [];
+          list.push(item);
+          byChannel.set(item.channelId, list);
+        }
+      }),
+      trimChannel: mock(() => 0),
+      getThreadRoot: mock(() => null),
+    };
+
+    ctrl.getOrCreateCRDT = mock(() => ({
+      hasMessage: mock(() => false),
+      addMessage: mock(() => {}),
+    }));
+    ctrl.persistentStore = {
+      saveMessages: mock(async () => {}),
+    };
+    ctrl.ui = {
+      renderMessages: mock(() => {}),
+      updateChannelHeader: mock(() => {}),
+      updateWorkspaceRail: mock(() => {}),
+    };
+    ctrl.activityItems = [];
+    ctrl.getActivityUnreadCount = mock(() => 0);
+    ctrl.maybeRecordMentionActivity = mock(() => {});
+    ctrl.maybeRecordThreadActivity = mock(() => {});
+
+    await (ChatController.prototype as any).handleMessageSyncResponse.call(ctrl, 'peer-a', {
+      workspaceId: 'ws-1',
+      messages: [{
+        id: 'msg-sync-me-1',
+        channelId: 'ch-1',
+        senderId: 'me',
+        content: 'synced outgoing',
+        timestamp: 1700000000000,
+        type: 'text',
+      }],
+    });
+
+    const inserted = (byChannel.get('ch-1') || []).find((m: any) => m.id === 'msg-sync-me-1');
+    expect(inserted).toBeDefined();
+    expect(inserted.status).toBe('sent');
+  });
+
   test('flushOfflineQueue persists replayed status/state (not UI-only)', async () => {
     const ctrl = makeBaseController();
     const outgoing = {

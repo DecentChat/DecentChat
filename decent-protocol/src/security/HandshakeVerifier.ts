@@ -10,6 +10,28 @@ export type HandshakeVerificationResult =
   | { ok: true }
   | { ok: false; reason: string };
 
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableJson(item)).join(',')}]`;
+  }
+  if (value && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .sort(([a], [b]) => a.localeCompare(b));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function normalizeComparableKey(key: string): string {
+  try {
+    const decoded = atob(key);
+    const parsed = JSON.parse(decoded);
+    return btoa(stableJson(parsed));
+  } catch {
+    return key;
+  }
+}
+
 /**
  * Verify a peer's handshake public key against a pre-stored expected key.
  *
@@ -33,8 +55,11 @@ export function verifyHandshakeKey(
     };
   }
 
-  // Both present — compare
-  if (preStoredKey !== handshakeKey) {
+  const expectedKey = normalizeComparableKey(preStoredKey);
+  const receivedKey = normalizeComparableKey(handshakeKey);
+
+  // Both present — compare after canonicalizing equivalent base64-encoded JWK JSON.
+  if (expectedKey !== receivedKey) {
     return {
       ok: false,
       reason:

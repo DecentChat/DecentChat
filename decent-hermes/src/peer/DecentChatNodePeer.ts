@@ -494,18 +494,7 @@ export class DecentChatNodePeer {
       };
 
       this.transport.onDisconnect = (peerId) => {
-        this.opts.log?.info(`[decentchat-peer] peer disconnected: ${peerId}`);
-        this.messageProtocol?.clearSharedSecret(peerId);
-        // DO NOT clear connectHandshakeAtByPeer on disconnect — the cooldown
-        // MUST persist across reconnects to avoid handshake-storm bans on the
-        // remote peer's MessageGuard (handshake bucket = 3 burst, 1/10s).
-        // A flapping connection can otherwise trigger a fresh handshake on
-        // every reconnect within seconds, escalating violations and getting
-        // us auto-banned. The cooldown still allows the bridge to send sync
-        // requests and other recovery on reconnect — only the handshake
-        // itself is throttled.
-        this.inboundHandshakeAtByPeer.delete(peerId);
-        this.decryptRecoveryAtByPeer.delete(peerId);
+        this.handlePeerDisconnect(peerId);
       };
 
       this.transport.onMessage = (fromPeerId, rawData) => {
@@ -1669,12 +1658,12 @@ export class DecentChatNodePeer {
     const channelId = msg.channelId as string | undefined;
     const requestId = msg.requestId as string | undefined;
     const query = msg.query;
-    const sendReject = (reason: string): void => {
+    const sendReject = async (reason: string): Promise<void> => {
       this.opts.log?.warn?.(
         `[decentchat-peer] Negentropy query rejected from ${fromPeerId.slice(0, 8)}: ${reason}`,
       );
       if (!this.transport || !requestId) return;
-      this.transport.send(fromPeerId, {
+      const payload = {
         type: 'message-sync-negentropy-response',
         requestId,
         ...(wsId ? { workspaceId: wsId } : {}),
@@ -1684,40 +1673,58 @@ export class DecentChatNodePeer {
           need: [],
         },
         error: 'rejected',
-      });
+      };
+      const accepted = this.transport.send(fromPeerId, payload);
+      if (!accepted) {
+        await this.enqueueOffline(fromPeerId, payload as any);
+      }
     };
 
     if (!wsId || !channelId || !requestId || !query) {
-      sendReject('invalid-request');
+      await sendReject('invalid-request');
       return;
     }
 
     const ws = this.workspaceManager.getWorkspace(wsId);
     if (!ws) {
-      sendReject('workspace-not-found');
+      await sendReject('workspace-not-found');
       return;
     }
     if (!ws.members.some((m: any) => m.peerId === fromPeerId)) {
-      sendReject('peer-not-member');
-      return;
-    }
-    if (!ws.channels.some((ch: any) => ch.id === channelId)) {
-      sendReject('channel-not-found');
+      await sendReject('peer-not-member');
       return;
     }
 
-    const localItems = this.messageStore.getMessages(channelId).map((m) => ({ id: m.id, timestamp: m.timestamp }));
+    let effectiveChannelId = channelId;
+    if (!ws.channels.some((ch: any) => ch.id === effectiveChannelId)) {
+      if (ws.channels.length === 1) {
+        // Invite-join bootstrap can race before the joiner has adopted the
+        // owner's canonical channel ID. In single-channel workspaces, map the
+        // provisional query onto the sole canonical channel instead of
+        // rejecting and forcing the joiner into a timeout path.
+        effectiveChannelId = ws.channels[0].id;
+      } else {
+        await sendReject('channel-not-found');
+        return;
+      }
+    }
+
+    const localItems = this.messageStore.getMessages(effectiveChannelId).map((m) => ({ id: m.id, timestamp: m.timestamp }));
     const negentropy = new Negentropy();
     await negentropy.build(localItems);
     const response = await negentropy.processQuery(query);
 
-    this.transport!.send(fromPeerId, {
+    const responsePayload = {
       type: 'message-sync-negentropy-response',
       requestId,
       workspaceId: wsId,
-      channelId,
+      channelId: effectiveChannelId,
       response,
-    });
+    };
+    const accepted = this.transport!.send(fromPeerId, responsePayload);
+    if (!accepted) {
+      await this.enqueueOffline(fromPeerId, responsePayload as any);
+    }
     this.opts.log?.info?.(`[decentchat-peer] Negentropy query from ${fromPeerId.slice(0, 8)} for channel ${channelId.slice(0, 8)}: ${localItems.length} local messages`);
   }
 
@@ -2767,6 +2774,35 @@ export class DecentChatNodePeer {
       }
       this.sendMessageSyncRequest(peerId, workspace.id, channelTimestamps);
     }
+  }
+
+  private handlePeerDisconnect(peerId: string): void {
+    this.opts.log?.info(`[decentchat-peer] peer disconnected: ${peerId}`);
+    this.messageProtocol?.clearSharedSecret(peerId);
+
+    // Default rule: preserve the handshake cooldown across reconnects to avoid
+    // handshake-storm bans on the remote peer's MessageGuard (3 burst, 1/10s).
+    //
+    // Exception: if the connection dies very shortly after we sent a handshake
+    // AND we never established a protocol session, the most likely scenario is
+    // that the data channel flapped before the handshake actually landed. In
+    // that case keeping the full 60s cooldown strands the browser-side join
+    // flow: the next reconnect arrives, but we suppress the very handshake the
+    // joiner still needs. Clear the cooldown only for that narrow bootstrap
+    // failure case so the next reconnect can try again immediately.
+    const lastHandshakeAt = this.connectHandshakeAtByPeer.get(peerId) ?? 0;
+    const disconnectedSoonAfterHandshake = lastHandshakeAt > 0 &&
+      Date.now() - lastHandshakeAt < 10_000;
+    if (!this.hasProtocolSession(peerId) && disconnectedSoonAfterHandshake) {
+      this.connectHandshakeAtByPeer.delete(peerId);
+      this.opts.log?.info?.(
+        `[decentchat-peer] clearing handshake cooldown for ${peerId.slice(0, 8)} ` +
+        `after early disconnect before session establishment`,
+      );
+    }
+
+    this.inboundHandshakeAtByPeer.delete(peerId);
+    this.decryptRecoveryAtByPeer.delete(peerId);
   }
 
   private async handlePeerConnect(peerId: string): Promise<void> {

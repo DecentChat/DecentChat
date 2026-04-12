@@ -6498,9 +6498,7 @@ export class ChatController {
       this.state.activeChannelId ?? undefined,
       this.state.activeWorkspaceId ?? undefined,
     );
-    const statusRecipientPeerIds = this.getOnlineRecipientPeerIds(recipientPeerIds);
     (msg as any).recipientPeerIds = recipientPeerIds;
-    (msg as any).statusRecipientPeerIds = statusRecipientPeerIds;
     (msg as any).ackedBy = [] as string[];
     (msg as any).ackedAt = {} as Record<string, number>;
     (msg as any).readBy = [] as string[];
@@ -6637,7 +6635,7 @@ export class ChatController {
         readBy: [],
         readAt: {},
       });
-      this.ui?.updateMessageStatus?.(msg.id, 'sent', { acked: 0, total: statusRecipientPeerIds.length });
+      this.ui?.updateMessageStatus?.(msg.id, 'sent', { acked: 0, total: recipientPeerIds.length, read: 0 });
     }
 
     const onlineRecipientsAfterDispatch = new Set(this.getOnlineRecipientPeerIds(recipientPeerIds));
@@ -8740,9 +8738,7 @@ export class ChatController {
       this.state.activeChannelId ?? undefined,
       this.state.activeWorkspaceId ?? undefined,
     );
-    const statusRecipientPeerIds = this.getOnlineRecipientPeerIds(recipientPeerIds);
     (msg as any).recipientPeerIds = recipientPeerIds;
-    (msg as any).statusRecipientPeerIds = statusRecipientPeerIds;
     (msg as any).ackedBy = [] as string[];
     (msg as any).ackedAt = {} as Record<string, number>;
     (msg as any).readBy = [] as string[];
@@ -8854,7 +8850,7 @@ export class ChatController {
         readBy: [],
         readAt: {},
       });
-      this.ui?.updateMessageStatus?.(msg.id, 'sent', { acked: 0, total: statusRecipientPeerIds.length, read: 0 });
+      this.ui?.updateMessageStatus?.(msg.id, 'sent', { acked: 0, total: recipientPeerIds.length, read: 0 });
     }
 
     const onlineRecipientsAfterDispatch = new Set(this.getOnlineRecipientPeerIds(recipientPeerIds));
@@ -10777,7 +10773,7 @@ export class ChatController {
               existing.threadId = msg.threadId ?? existing.threadId;
               existing.timestamp = Math.max(existing.timestamp, msg.timestamp || existing.timestamp);
               existing.type = (msg.type || existing.type || 'text') as 'text' | 'file' | 'system';
-              existing.status = 'delivered';
+              existing.status = this.getSyncedMessageStatus(msg.senderId, existing.status);
               (existing as any).streaming = false;
               if (msg.vectorClock) (existing as any).vectorClock = msg.vectorClock;
               toRepair.push(existing);
@@ -10796,7 +10792,7 @@ export class ChatController {
           type: (msg.type || 'text') as 'text' | 'file' | 'system',
           threadId: msg.threadId,
           prevHash: msg.prevHash || '',
-          status: 'delivered' as const,
+          status: this.getSyncedMessageStatus(msg.senderId),
           vectorClock: msg.vectorClock,
         };
 
@@ -10904,6 +10900,28 @@ export class ChatController {
       const crdt = this.messageCRDTs.get(channelId);
       if (crdt) crdt.trimChannel(channelId, cap);
     }
+  }
+
+  private getSyncedMessageStatus(
+    senderId: string,
+    currentStatus?: PlaintextMessage['status'],
+  ): PlaintextMessage['status'] {
+    const status = currentStatus === 'pending'
+      || currentStatus === 'sent'
+      || currentStatus === 'delivered'
+      || currentStatus === 'read'
+      ? currentStatus
+      : 'pending';
+
+    if (senderId !== this.state.myPeerId) {
+      return status === 'read' ? 'read' : 'delivered';
+    }
+
+    if (status === 'read' || status === 'delivered' || status === 'sent') {
+      return status;
+    }
+
+    return 'sent';
   }
 
   private extractQueuedOpId(item: any): string | null {
@@ -11922,15 +11940,20 @@ export class ChatController {
   }
 
   private getStatusMessageRecipients(msg: PlaintextMessage, fallbackRecipients?: string[]): string[] {
-    const explicit = Array.isArray((msg as any).statusRecipientPeerIds)
-      ? (msg as any).statusRecipientPeerIds.filter((id: unknown): id is string => typeof id === 'string' && id.length > 0)
+    const explicit: string[] = Array.isArray((msg as any).statusRecipientPeerIds)
+      ? ((msg as any).statusRecipientPeerIds as unknown[]).filter(
+        (id: unknown): id is string => typeof id === 'string' && id.length > 0,
+      )
       : [];
-    if (explicit.length > 0) return Array.from(new Set(explicit));
     const baseline = Array.isArray(fallbackRecipients) && fallbackRecipients.length > 0
       ? fallbackRecipients
       : this.getStableMessageRecipients(msg);
-    return Array.from(new Set(
+    const normalizedBaseline = Array.from(new Set(
       baseline.filter((id) => typeof id === 'string' && id.length > 0 && id !== this.state.myPeerId),
+    ));
+    if (normalizedBaseline.length > 0) return normalizedBaseline;
+    return Array.from(new Set(
+      explicit.filter((id) => typeof id === 'string' && id.length > 0 && id !== this.state.myPeerId),
     ));
   }
 
