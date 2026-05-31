@@ -563,6 +563,9 @@ export class MessageProtocol {
     const selectedPublic = oneTimeKey?.publicKey ?? bundle.signedPreKey.publicKey;
 
     if (!selectedPublic) return null;
+    if (!oneTimeKey) {
+      console.warn(`[PreKey] One-time pre-keys exhausted for ${peerId.slice(0, 8)}; falling back to signed pre-key`);
+    }
     if (!oneTimeKey && bundle.signedPreKey.expiresAt <= Date.now()) {
       return null;
     }

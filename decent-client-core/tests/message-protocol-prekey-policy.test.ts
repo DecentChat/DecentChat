@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, mock, test } from 'bun:test';
 import { CryptoManager } from '@decentchat/protocol';
 import type { PersistedLocalPreKeyState, PreKeyBundle, SerializedRatchetState } from '@decentchat/protocol';
 import { MessageProtocol } from '../src/messages/MessageProtocol';
@@ -172,5 +172,45 @@ describe('MessageProtocol pre-key lifecycle policy', () => {
 
     expect(loaded).toBeNull();
     expect(deletedPeerId).toBe('bob-peer');
+  });
+
+  test('falls back to signed pre-key with warning when one-time pre-keys are exhausted', async () => {
+    const aliceCrypto = new CryptoManager();
+    const aliceSigning = await aliceCrypto.generateSigningKeyPair();
+
+    const bobCrypto = new CryptoManager();
+    const bobSigning = await bobCrypto.generateSigningKeyPair();
+
+    const alice = new MessageProtocol(aliceCrypto, 'alice-peer');
+    const bob = new MessageProtocol(bobCrypto, 'bob-peer');
+
+    alice.setPersistence(createBasePersistence());
+    bob.setPersistence(createBasePersistence());
+
+    await alice.init(aliceSigning);
+    await bob.init(bobSigning);
+
+    const bobBundle = await bob.createPreKeyBundle();
+    const stored = await alice.storePeerPreKeyBundle('bob-peer', {
+      ...bobBundle,
+      oneTimePreKeys: [],
+    });
+    expect(stored).toBe(true);
+
+    const warnSpy = mock(() => {});
+    const originalWarn = console.warn;
+    console.warn = warnSpy as any;
+    try {
+      const envelope = await alice.encryptMessage('bob-peer', 'offline hello');
+      expect((envelope as any).protocolVersion).toBe(3);
+      expect((envelope as any).sessionInit?.selectedPreKeyType).toBe('signed');
+      expect((envelope as any).sessionInit?.selectedPreKeyId).toBe(bobBundle.signedPreKey.keyId);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('One-time pre-keys exhausted'));
+
+      const decrypted = await bob.decryptMessage('alice-peer', envelope as any, aliceSigning.publicKey);
+      expect(decrypted).toBe('offline hello');
+    } finally {
+      console.warn = originalWarn;
+    }
   });
 });
