@@ -16,7 +16,6 @@
   import YouScreen from './screens/YouScreen.svelte';
   import WelcomeScreen from './screens/onboarding/WelcomeScreen.svelte';
   import CreateIdentityScreen from './screens/onboarding/CreateIdentityScreen.svelte';
-  import ImportIdentityScreen from './screens/onboarding/ImportIdentityScreen.svelte';
   import RecoverAccountScreen from './screens/onboarding/RecoverAccountScreen.svelte';
   import SeedBackupAlert from './components/SeedBackupAlert.svelte';
 
@@ -44,7 +43,7 @@
 
   type TabId = 'chats' | 'contacts' | 'calls' | 'you';
   type ChatNavDirection = 'forward' | 'back';
-  type OnboardingStep = 'welcome' | 'create' | 'import' | 'recover';
+  type OnboardingStep = 'welcome' | 'create' | 'recover';
   type OnboardingState = 'checking' | 'required' | 'ready';
 
   const tabs = [
@@ -504,10 +503,8 @@
         <WelcomeScreen onCreate={openCreateIdentity} onRecover={openRecoverIdentity} />
       {:else if onboardingStep === 'create'}
         <CreateIdentityScreen onBack={openWelcome} onContinue={completeOnboarding} />
-      {:else if onboardingStep === 'recover'}
-        <RecoverAccountScreen onBack={openWelcome} onContinue={completeOnboarding} />
       {:else}
-        <ImportIdentityScreen onBack={openWelcome} onContinue={completeOnboarding} />
+        <RecoverAccountScreen onBack={openWelcome} onContinue={completeOnboarding} />
       {/if}
 
       {#if onboardingError}
