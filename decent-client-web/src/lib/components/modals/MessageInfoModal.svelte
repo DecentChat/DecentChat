@@ -5,10 +5,21 @@
 <script lang="ts" module>
   import { mount, unmount } from 'svelte';
 
+  interface RecipientStateInfo {
+    peerId: string;
+    name: string;
+    state: 'pending' | 'delivered' | 'acked' | 'read';
+    at?: number;
+    deliveredAt?: number;
+    ackedAt?: number;
+    readAt?: number;
+  }
+
   interface ReceiptInfo {
     messageId: string;
     channelId: string;
     recipients: Array<{ peerId: string; name: string; at?: number }>;
+    recipientStates?: RecipientStateInfo[];
     delivered: Array<{ peerId: string; name: string; at?: number }>;
     read: Array<{ peerId: string; name: string; at?: number }>;
     pending: Array<{ peerId: string; name: string; at?: number }>;
@@ -35,8 +46,6 @@
 </script>
 
 <script lang="ts">
-  import { escapeHtml } from '$lib/utils/peer';
-
   interface Props {
     info: ReceiptInfo;
     onClose: () => void;
@@ -50,6 +59,73 @@
 
   function handleOverlayClick(e: MouseEvent) {
     if (e.target === e.currentTarget) onClose();
+  }
+
+  function toLegacyRecipientStates(info: ReceiptInfo): RecipientStateInfo[] {
+    const states = new Map<string, RecipientStateInfo>();
+
+    for (const recipient of info.recipients) {
+      states.set(recipient.peerId, {
+        peerId: recipient.peerId,
+        name: recipient.name,
+        state: 'pending',
+      });
+    }
+    for (const recipient of info.delivered) {
+      states.set(recipient.peerId, {
+        peerId: recipient.peerId,
+        name: recipient.name,
+        state: 'delivered',
+        ...(typeof recipient.at === 'number' ? { deliveredAt: recipient.at, at: recipient.at } : {}),
+      });
+    }
+    for (const recipient of info.read) {
+      states.set(recipient.peerId, {
+        peerId: recipient.peerId,
+        name: recipient.name,
+        state: 'read',
+        ...(typeof recipient.at === 'number' ? { readAt: recipient.at, at: recipient.at } : {}),
+      });
+    }
+    for (const recipient of info.pending) {
+      states.set(recipient.peerId, {
+        peerId: recipient.peerId,
+        name: recipient.name,
+        state: 'pending',
+      });
+    }
+
+    return info.recipients
+      .map((recipient) => states.get(recipient.peerId))
+      .filter((recipient): recipient is RecipientStateInfo => Boolean(recipient));
+  }
+
+  const recipientStates = $derived(
+    Array.isArray(info.recipientStates) && info.recipientStates.length > 0
+      ? info.recipientStates
+      : toLegacyRecipientStates(info),
+  );
+
+  function stateBadgeClass(state: RecipientStateInfo['state']): 'pending' | 'delivered' | 'acked' {
+    if (state === 'read') return 'acked';
+    return state;
+  }
+
+  function stateLabel(state: RecipientStateInfo['state']): string {
+    if (state === 'read') return 'acked';
+    return state;
+  }
+
+  function stateNote(state: RecipientStateInfo['state']): string {
+    return state === 'read' ? 'read' : '';
+  }
+
+  function stateAt(recipient: RecipientStateInfo): number | undefined {
+    if (typeof recipient.at === 'number') return recipient.at;
+    if (recipient.state === 'read') return recipient.readAt ?? recipient.ackedAt;
+    if (recipient.state === 'acked') return recipient.ackedAt;
+    if (recipient.state === 'delivered') return recipient.deliveredAt;
+    return undefined;
   }
 
   $effect(() => {
@@ -83,6 +159,27 @@
         {/if}
       </div>
     {/snippet}
+
+    <div class="message-info-section">
+      <div class="message-info-title">Per-recipient status <span class="message-info-count">({recipientStates.length})</span></div>
+      {#if recipientStates.length > 0}
+        <ul class="message-info-list message-info-state-list">
+          {#each recipientStates as recipient}
+            <li>
+              <span class="name">{recipient.name}</span>
+              <span class="peer">{recipient.peerId.slice(0, 8)}</span>
+              <span class="message-info-state-badge {stateBadgeClass(recipient.state)}">{stateLabel(recipient.state)}</span>
+              {#if stateNote(recipient.state)}
+                <span class="message-info-state-note">{stateNote(recipient.state)}</span>
+              {/if}
+              <span class="at">{fmt(stateAt(recipient))}</span>
+            </li>
+          {/each}
+        </ul>
+      {:else}
+        <div class="message-info-empty">—</div>
+      {/if}
+    </div>
 
     {@render recipientSection('Read by', info.read)}
     {@render recipientSection('Delivered to', info.delivered)}

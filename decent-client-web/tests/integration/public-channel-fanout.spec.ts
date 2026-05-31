@@ -26,7 +26,11 @@ function makeWorkspace(channelPolicyMode: 'public-workspace' | 'explicit', peerI
         workspaceId: 'ws-1',
         name: 'general',
         type: 'channel' as const,
-        members: [],
+        // Explicit channels carry their explicit membership list (mirrors
+        // WorkspaceManager.createChannel, which only ever produces an
+        // `explicit` policy with a non-empty members array). public-workspace
+        // channels resolve recipients via bounded gossip and ignore this list.
+        members: channelPolicyMode === 'explicit' ? [...peerIds] : [],
         accessPolicy: { mode: channelPolicyMode },
         createdBy: 'me',
         createdAt: 1,

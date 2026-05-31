@@ -185,6 +185,7 @@ export class PublicWorkspaceController {
     return {
       workspaceId,
       pageSize,
+      total: filtered.length,
       cursor,
       nextCursor: hasMore && members.length > 0 ? this.memberCursor(members[members.length - 1]!) : undefined,
       members,

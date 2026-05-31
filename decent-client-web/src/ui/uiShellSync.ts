@@ -1,5 +1,5 @@
 import type { WorkspaceManager, MessageStore, PlaintextMessage } from '@decentchat/protocol';
-import type { AppState } from '../main';
+import type { AppState } from '../app/types';
 import type { UICallbacks } from './types';
 import { shellData } from '../lib/stores/shell.svelte';
 import { cachedData, huddleUI, lightboxUI } from '../lib/stores/ui.svelte';
@@ -197,11 +197,48 @@ export function createShellSyncHelpers(ctx: ShellSyncContext): ShellSyncHelpers 
     return channel ? (channel.type === 'dm' ? channel.name : '#' + channel.name) : 'the channel';
   }
 
+  function samePeerList(left: string[] | undefined, right: string[]): boolean {
+    if (!Array.isArray(left)) return right.length === 0;
+    if (left.length !== right.length) return false;
+    return left.every((peerId, index) => peerId === right[index]);
+  }
+
+  function bindMessageDeliverySummary(message: PlaintextMessage): PlaintextMessage {
+    if (!callbacks.getMessageDeliverySummary || message.senderId !== state.myPeerId) return message;
+
+    const summary = callbacks.getMessageDeliverySummary(message.id);
+    if (!summary) return message;
+
+    const recipientPeerIds = summary.recipients.map((recipient) => recipient.peerId);
+    const ackedBy = summary.recipients
+      .filter((recipient) => recipient.state === 'acked' || recipient.state === 'read')
+      .map((recipient) => recipient.peerId);
+    const readBy = summary.recipients
+      .filter((recipient) => recipient.state === 'read')
+      .map((recipient) => recipient.peerId);
+
+    const sameStatus = (message as any).status === summary.status;
+    const sameRecipients = samePeerList((message as any).recipientPeerIds, recipientPeerIds);
+    const sameAcked = samePeerList((message as any).ackedBy, ackedBy);
+    const sameRead = samePeerList((message as any).readBy, readBy);
+
+    if (sameStatus && sameRecipients && sameAcked && sameRead) return message;
+
+    return {
+      ...message,
+      status: summary.status,
+      recipientPeerIds,
+      ackedBy,
+      readBy,
+    } as PlaintextMessage;
+  }
+
   function syncShellMessages(): void {
     const channelName = getActiveChannelName();
     const messages = state.activeChannelId
       ? messageStore.getMessages(state.activeChannelId)
           .filter((m: PlaintextMessage) => !m.threadId)
+          .map((m: PlaintextMessage) => bindMessageDeliverySummary(m))
       : [];
 
     shellData.messages.messages = messages;
@@ -231,12 +268,14 @@ export function createShellSyncHelpers(ctx: ShellSyncContext): ShellSyncHelpers 
       const allMsgs = messageStore.getMessages(state.activeChannelId);
       let parent = allMsgs.find((m: PlaintextMessage) => m.id === state.activeThreadId);
       if (!parent) parent = messageStore.getThreadRoot(state.activeThreadId);
-      const replies = messageStore.getThread(state.activeChannelId, state.activeThreadId!);
+      const replies = messageStore
+        .getThread(state.activeChannelId, state.activeThreadId!)
+        .map((reply: PlaintextMessage) => bindMessageDeliverySummary(reply));
 
       shellData.thread.open = state.threadOpen;
       shellData.thread.threadId = state.activeThreadId;
       shellData.thread.channelId = state.activeChannelId;
-      shellData.thread.parentMessage = parent ?? null;
+      shellData.thread.parentMessage = parent ? bindMessageDeliverySummary(parent) : null;
       shellData.thread.replies = replies;
     }
     shellData.thread.myPeerId = state.myPeerId;

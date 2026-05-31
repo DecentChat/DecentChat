@@ -1212,6 +1212,39 @@ body.debug-mode .msg-delivery-detail {
   font-size: 11px;
   margin-left: 8px;
 }
+.message-info-state-list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.message-info-state-badge {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+.message-info-state-badge.pending {
+  color: var(--text-light);
+  border-color: var(--border);
+}
+.message-info-state-badge.delivered {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--text-light) 60%, transparent);
+}
+.message-info-state-badge.acked {
+  color: var(--accent, #5865F2);
+  border-color: color-mix(in srgb, var(--accent, #5865F2) 50%, transparent);
+}
+.message-info-state-note {
+  color: var(--text-light);
+  font-size: 11px;
+}
 .message-info-empty {
   color: var(--text-light);
   font-size: 12px;

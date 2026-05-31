@@ -9,7 +9,7 @@ import type {
   InviteData,
 } from '@decentchat/protocol';
 import type { HuddleState, HuddleParticipant } from '../huddle/HuddleManager';
-import type { AppState } from '../main';
+import type { AppState } from '../app/types';
 import type { UIService } from './uiService.types';
 export type { UIService } from './uiService.types';
 import { MessageSearch } from './MessageSearch';

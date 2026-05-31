@@ -4,7 +4,7 @@
 
 import type { CommandParser, CommandResult } from './CommandParser';
 import type { ChatController } from '../app/ChatController';
-import type { AppState } from '../main';
+import type { AppState } from '../app/types';
 import { copyToClipboard } from '../lib/utils/clipboard';
 
 export function registerCommands(parser: CommandParser, ctrl: ChatController, state: AppState): void {

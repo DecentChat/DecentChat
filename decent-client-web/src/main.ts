@@ -13,6 +13,7 @@ import {
   shouldHydrateTitleTooltipAttribute,
 } from './ui/titleTooltipObserver';
 import { canGenerateSeed } from './lib/identity/seedSettings';
+import { createAppState, type AppState } from './app/types';
 import { ConnectionRetryProgress } from './app/ConnectionRetryProgress';
 import { isChunkLoadError, renderChunkLoadError } from './lib/utils/chunkLoadError';
 import { classifySingleTabMessage, isSingleTabLockRoute } from './app/singleTabLock';
@@ -240,28 +241,6 @@ function initTitleTooltipObserver(): void {
   });
 }
 
-// ---------------------------------------------------------------------------
-// Shared application state (passed by reference to both modules)
-// ---------------------------------------------------------------------------
-
-export interface AppState {
-  myPeerId: string;
-  myAlias: string;
-  /** Per-workspace display name overrides; falls back to myAlias */
-  workspaceAliases: Record<string, string>;
-  connectedPeers: Set<string>;
-  /** Peers where a connect() call is in flight but the connection isn't open yet */
-  connectingPeers: Set<string>;
-  readyPeers: Set<string>;
-  activeWorkspaceId: string | null;
-  activeChannelId: string | null;
-  activeThreadId: string | null;
-  threadOpen: boolean;
-  sidebarOpen: boolean;
-  /** When viewing a standalone DM (not a workspace DM), this is set */
-  activeDirectConversationId: string | null;
-}
-
 function escapeHtml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -433,20 +412,7 @@ async function init(): Promise<void> {
     import('./lib/company-sim/controlPlane'),
   ]);
 
-  const state: AppState = {
-    myPeerId: '',
-    myAlias: '',
-    workspaceAliases: {},
-    connectedPeers: new Set(),
-    connectingPeers: new Set(),
-    readyPeers: new Set(),
-    activeWorkspaceId: null,
-    activeChannelId: null,
-    activeThreadId: null,
-    threadOpen: false,
-    sidebarOpen: false,
-    activeDirectConversationId: null,
-  };
+  const state: AppState = createAppState();
 
   // Create controller (owns all protocol instances)
   const ctrl = new ChatController(state);
@@ -686,6 +652,7 @@ async function init(): Promise<void> {
     onChannelViewed: (channelId) => ctrl.onChannelViewed(channelId),
     getDisplayNameForPeer: (peerId) => ctrl.getDisplayNameForPeer(peerId),
     getMessageReceiptInfo: (messageId) => ctrl.getMessageReceiptInfo(messageId),
+    getMessageDeliverySummary: (messageId) => ctrl.getMessageDeliverySummary(messageId),
     getConnectionStatus: () => ctrl.getConnectionStatus(),
     retryReconnect: () => ctrl.retryReconnectNow(),
     loadOlderMessages: (channelId) => ctrl.loadOlderMessages(channelId),

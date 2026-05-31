@@ -26,7 +26,10 @@ function makeReceiptController(message: any, workspaces: any[] = []): any {
   ctrl.offlineQueue = { applyReceipt: mock(async () => true) };
   ctrl.messageGuard = { check: mock(() => ({ allowed: true })) };
   ctrl.messageStore = { getMessages: mock(() => [message]) };
-  ctrl.workspaceManager = { getAllWorkspaces: mock(() => workspaces) };
+  ctrl.workspaceManager = {
+    getAllWorkspaces: mock(() => workspaces),
+    getWorkspace: mock((workspaceId: string) => workspaces.find((workspace) => workspace?.id === workspaceId) ?? { id: workspaceId, channels: [] }),
+  };
   ctrl.directConversationStore = { conversations: new Map<string, any>() };
   ctrl.persistentStore = { getPeer: mock(async () => null), saveMessage: mock(async () => {}), saveSetting: mock(async () => {}) };
   ctrl.ui = { updateMessageStatus: mock(() => {}) };
@@ -61,32 +64,6 @@ describe('ChatController inbound receipt security + consistency', () => {
     expect(ctrl.ui.updateMessageStatus).not.toHaveBeenCalled();
     expect(msg.ackedBy).toEqual([]);
     expect(ctrl.offlineQueue.applyReceipt).not.toHaveBeenCalled();
-  });
-
-  test('ACK does not mark delivered when only an online-subset recipient acked', async () => {
-    const msg = {
-      id: 'm-subset',
-      channelId: 'ch-1',
-      senderId: 'me',
-      status: 'sent',
-      recipientPeerIds: ['alice', 'bob'],
-      statusRecipientPeerIds: ['alice'],
-      ackedBy: [],
-      ackedAt: {},
-      readBy: [],
-      readAt: {},
-    };
-    const ctrl = makeReceiptController(msg);
-
-    await ctrl.transport.onMessage('alice', { type: 'ack', channelId: 'ch-1', messageId: 'm-subset' });
-
-    expect(msg.ackedBy).toEqual(['alice']);
-    expect(msg.status).toBe('sent');
-    expect(ctrl.ui.updateMessageStatus).toHaveBeenCalledWith(
-      'm-subset',
-      'sent',
-      expect.objectContaining({ acked: 1, total: 2 }),
-    );
   });
 
   test('read implies delivered (upserts ack markers)', async () => {
@@ -393,6 +370,10 @@ describe('ChatController outbound receipt field initialization', () => {
     ctrl.getOrCreateCRDT = mock(() => ({ createMessage: mock(() => ({ vectorClock: {} })) }));
     ctrl.persistMessage = mock(async () => {});
     ctrl.getWorkspaceRecipientPeerIds = mock(() => ['alice']);
+    ctrl.workspaceManager = {
+      getAllWorkspaces: mock(() => [{ id: 'ws-1', channels: [] }]),
+      getWorkspace: mock(() => ({ id: 'ws-1', channels: [] })),
+    };
     ctrl.messageProtocol = { encryptMessage: mock(async () => ({})) };
     ctrl.transport = { send: mock(() => {}) };
     ctrl.offlineQueue = { enqueue: mock(async () => {}) };

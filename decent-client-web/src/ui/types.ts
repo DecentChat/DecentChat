@@ -407,9 +407,34 @@ export interface UICallbacks {
     messageId: string;
     channelId: string;
     recipients: Array<{ peerId: string; name: string; at?: number }>;
+    recipientStates: Array<{
+      peerId: string;
+      name: string;
+      state: 'pending' | 'delivered' | 'acked' | 'read';
+      at?: number;
+      deliveredAt?: number;
+      ackedAt?: number;
+      readAt?: number;
+    }>;
     delivered: Array<{ peerId: string; name: string; at?: number }>;
     read: Array<{ peerId: string; name: string; at?: number }>;
     pending: Array<{ peerId: string; name: string; at?: number }>;
+  } | null;
+  getMessageDeliverySummary?: (messageId: string) => {
+    messageId: string;
+    channelId: string;
+    status: 'pending' | 'sent' | 'delivered' | 'read';
+    acked: number;
+    read: number;
+    total: number;
+    recipients: Array<{
+      peerId: string;
+      name: string;
+      state: 'pending' | 'delivered' | 'acked' | 'read';
+      deliveredAt?: number;
+      ackedAt?: number;
+      readAt?: number;
+    }>;
   } | null;
   getSettings?: () => Promise<any>;
   generateInviteURL?: (workspaceId: string, opts?: { permanent?: boolean }) => string | Promise<string>;

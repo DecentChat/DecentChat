@@ -1,6 +1,6 @@
 import type { WorkspaceManager, InviteData, Contact, WorkspacePermissions } from '@decentchat/protocol';
 import { InviteURI } from '@decentchat/protocol';
-import type { AppState } from '../main';
+import type { AppState } from '../app/types';
 import type { UICallbacks, WorkspaceInviteItem, WorkspaceInviteLists, WorkspaceMemberDirectoryView } from './types';
 import { copyToClipboard } from '../lib/utils/clipboard';
 import { cachedData } from '../lib/stores/ui.svelte';
