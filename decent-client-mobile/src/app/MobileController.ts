@@ -27,7 +27,15 @@ import {
   type Workspace,
   type WorkspaceMember,
 } from '@decentchat/protocol';
-import { KeyStore, MessageProtocol, type HandshakeData } from 'decent-client-core';
+import {
+  KeyStore,
+  MessageProtocol,
+  buildMessageDeliverySummary,
+  buildMessageReceiptInfo,
+  type HandshakeData,
+  type MessageDeliverySummary,
+  type MessageDeliveryReceiptInfo,
+} from 'decent-client-core';
 import { PeerTransport as PeerJSTransport } from '@decentchat/transport-webrtc';
 import * as appState from '../stores/appState';
 import { incomingCall } from '../stores/huddleState';
@@ -3116,6 +3124,51 @@ export class MobileController {
 
     await this.persistentStore.saveMessage(applied.message);
     this.syncChannelMessages(payload.channelId);
+  }
+
+  /**
+   * Build a per-recipient delivery summary for one of my sent messages.
+   * Reuses the shared core builder (same logic as the web client). Mobile has
+   * no custody store, so custodyRecipientStates is empty and the summary is
+   * derived purely from the message's ackedBy/readBy/ackedAt/readAt fields.
+   */
+  getMessageDeliverySummary(channelId: string, messageId: string): MessageDeliverySummary | null {
+    const message = this.messageStore.getMessages(channelId).find((candidate) => candidate.id === messageId);
+    if (!message) return null;
+
+    const myPeerId = get(appState.myPeerId);
+    // Only own messages have a meaningful per-recipient delivery summary.
+    if (myPeerId && message.senderId !== myPeerId) return null;
+
+    const recipients = (message.recipientPeerIds ?? []).filter(
+      (peerId): peerId is string => typeof peerId === 'string' && peerId.length > 0 && peerId !== myPeerId,
+    );
+
+    return buildMessageDeliverySummary({
+      messageId,
+      channelId,
+      status: message.status,
+      recipients,
+      ackedBy: message.ackedBy,
+      ackedAt: (message as PlaintextMessage & { ackedAt?: Record<string, number> }).ackedAt,
+      readBy: message.readBy,
+      readAt: (message as PlaintextMessage & { readAt?: Record<string, number> }).readAt,
+      custodyRecipientStates: [],
+      resolveRecipientName: (peerId) => this.getPeerDisplayName(peerId, this.findWorkspaceIdForChannel(channelId)),
+    });
+  }
+
+  getMessageReceiptInfo(channelId: string, messageId: string): MessageDeliveryReceiptInfo | null {
+    const summary = this.getMessageDeliverySummary(channelId, messageId);
+    if (!summary) return null;
+    return buildMessageReceiptInfo(summary);
+  }
+
+  private findWorkspaceIdForChannel(channelId: string): string | null {
+    const workspace = this.workspaceManager
+      .getAllWorkspaces()
+      .find((candidate) => candidate.channels.some((channel) => channel.id === channelId));
+    return workspace?.id ?? null;
   }
 
   private handleTypingControl(peerId: string, payload: TypingPayload): void {

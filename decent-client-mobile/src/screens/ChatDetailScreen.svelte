@@ -3,7 +3,9 @@
 <script lang="ts">
   import { onDestroy, tick } from 'svelte';
   import type { AttachmentMeta, PlaintextMessage } from 'decent-protocol';
+  import type { MessageDeliveryReceiptInfo } from 'decent-client-core';
   import ScreenHeader from '../components/ScreenHeader.svelte';
+  import MessageInfoSheet from '../components/MessageInfoSheet.svelte';
   import { messages, myPeerId, typingByChannel, workspaces } from '../stores/appState';
   import type { MobileController } from '../app/MobileController';
 
@@ -46,6 +48,8 @@
   let messagesEl = $state<HTMLElement | null>(null);
   let editingMessageId = $state<string | null>(null);
   let replyToMessageId = $state<string | null>(null);
+  let messageInfoOpen = $state(false);
+  let messageInfo = $state<MessageDeliveryReceiptInfo | null>(null);
   let typingActive = $state(false);
   let typingTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -223,6 +227,17 @@
     if (status === 'delivered') return '✓';
     if (status === 'failed') return '!';
     return '•';
+  }
+
+  function openMessageInfo(messageId: string): void {
+    if (!controller) return;
+    messageInfo = controller.getMessageReceiptInfo(channelId, messageId);
+    messageInfoOpen = messageInfo !== null;
+  }
+
+  function closeMessageInfo(): void {
+    messageInfoOpen = false;
+    messageInfo = null;
   }
 
   function armTypingTimeout(): void {
@@ -432,9 +447,14 @@
                 {/if}
                 <time class="bubble-time">{formatTime(item.timestamp)}</time>
                 {#if item.mine}
-                  <span class="bubble-status" aria-label={`Message status ${item.status ?? 'sent'}`}>
+                  <button
+                    type="button"
+                    class="bubble-status"
+                    aria-label={`Message status ${item.status ?? 'sent'}. Tap for delivery details.`}
+                    onclick={() => openMessageInfo(item.id)}
+                  >
                     {statusLabel(item.status)}
-                  </span>
+                  </button>
                 {/if}
               </div>
             </div>
@@ -495,6 +515,8 @@
     >↑</button>
   </footer>
 </section>
+
+<MessageInfoSheet open={messageInfoOpen} info={messageInfo} onClose={closeMessageInfo} />
 
 <style>
   .chat-detail {
@@ -640,6 +662,15 @@
   .bubble-status {
     font-weight: 700;
     letter-spacing: 0.02em;
+    border: none;
+    background: transparent;
+    padding: 0 2px;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .bubble-status:active {
+    opacity: 0.6;
   }
 
   .message-actions {
