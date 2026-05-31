@@ -31,15 +31,19 @@ import { KeyStore, MessageProtocol, type HandshakeData } from 'decent-client-cor
 import { PeerTransport as PeerJSTransport } from '@decentchat/transport-webrtc';
 import * as appState from '../stores/appState';
 import { CallManager } from './CallManager';
+import { MobileBlobStorageAdapter } from '../storage/MobileBlobStorageAdapter';
 
 interface WorkspaceStatePayload {
   type: 'workspace-state';
   name: string;
   description?: string;
-  channels: Array<Pick<Channel, 'id' | 'name' | 'type'>>;
+  channels: Array<
+    Pick<Channel, 'id' | 'name' | 'type'>
+      & Partial<Pick<Channel, 'members' | 'accessPolicy' | 'createdBy' | 'createdAt'>>
+  >;
   members: Array<
     Pick<WorkspaceMember, 'peerId' | 'alias' | 'publicKey' | 'role'> &
-      Partial<Pick<WorkspaceMember, 'signingPublicKey' | 'identityId' | 'devices' | 'isBot'>>
+      Partial<Pick<WorkspaceMember, 'signingPublicKey' | 'identityId' | 'devices' | 'isBot' | 'allowWorkspaceDMs'>>
   >;
   inviteCode?: string;
   permissions?: Workspace['permissions'];
@@ -241,6 +245,7 @@ export class MobileController {
   readonly messageStore = new MessageStore();
   readonly contactStore = new MemoryContactStore();
   readonly directConversationStore = new MemoryDirectConversationStore();
+  readonly blobStorage = new MobileBlobStorageAdapter();
 
   readonly transport: PeerJSTransport;
   readonly callManager: CallManager;
@@ -1926,6 +1931,10 @@ export class MobileController {
       const remoteAccessPolicy = remoteChannel.accessPolicy
         ? JSON.parse(JSON.stringify(remoteChannel.accessPolicy))
         : (remoteChannel.type === 'channel' ? { mode: 'public-workspace', workspaceId: workspace.id } : undefined);
+      const remoteCreatedAt =
+        typeof remoteChannel.createdAt === 'number' && Number.isFinite(remoteChannel.createdAt)
+          ? remoteChannel.createdAt
+          : undefined;
 
       const localChannel = workspace.channels.find(
         (item) => item.id === remoteChannel.id || (item.name === remoteChannel.name && item.type === remoteChannel.type),
@@ -1940,7 +1949,7 @@ export class MobileController {
           members: remoteMembers.length > 0 ? remoteMembers : workspace.members.map((member) => member.peerId),
           ...(remoteAccessPolicy ? { accessPolicy: remoteAccessPolicy } : {}),
           createdBy: remoteChannel.createdBy || peerId,
-          createdAt: Number.isFinite(remoteChannel.createdAt) ? remoteChannel.createdAt : Date.now(),
+          createdAt: remoteCreatedAt ?? Date.now(),
         });
         continue;
       }
@@ -1964,8 +1973,8 @@ export class MobileController {
       if (remoteChannel.createdBy && !localChannel.createdBy) {
         localChannel.createdBy = remoteChannel.createdBy;
       }
-      if (Number.isFinite(remoteChannel.createdAt) && !Number.isFinite(localChannel.createdAt)) {
-        localChannel.createdAt = remoteChannel.createdAt;
+      if (typeof remoteCreatedAt === 'number' && !Number.isFinite(localChannel.createdAt)) {
+        localChannel.createdAt = remoteCreatedAt;
       }
     }
 

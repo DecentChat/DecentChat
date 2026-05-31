@@ -1,4 +1,5 @@
 import { mount } from 'svelte';
+import { createCoreAppState } from 'decent-client-core';
 import App from './App.svelte';
 import { setupNativePlugins } from './native/plugins';
 import { setupIOSFixes } from './native/ios-fixes';
@@ -21,6 +22,7 @@ function ensureViewportMeta() {
 
 ensureViewportMeta();
 setupIOSFixes();
+void createCoreAppState();
 
 // Register service worker for PWA auto-update
 if ('serviceWorker' in navigator) {

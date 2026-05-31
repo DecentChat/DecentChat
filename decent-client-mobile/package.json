@@ -11,6 +11,7 @@
     "test:e2e": "playwright test",
     "test:e2e:headed": "playwright test --headed",
     "test:e2e:ui": "playwright test --ui",
+    "ios": "bun run build && bun run ios:sync && bun run ios:open",
     "ios:sync": "cap sync ios",
     "ios:open": "cap open ios",
     "ios:build": "bash scripts/build-ios.sh"
@@ -32,6 +33,7 @@
     "vite": "^5.4.0"
   },
   "devDependencies": {
+    "@capacitor/cli": "^7.0.0",
     "@sveltejs/vite-plugin-svelte": "4",
     "@types/qrcode": "^1.5.6",
     "@vitejs/plugin-basic-ssl": "^2.2.0",
