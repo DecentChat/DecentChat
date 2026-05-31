@@ -30,8 +30,15 @@ import {
 import { KeyStore, MessageProtocol, type HandshakeData } from 'decent-client-core';
 import { PeerTransport as PeerJSTransport } from '@decentchat/transport-webrtc';
 import * as appState from '../stores/appState';
+import { incomingCall } from '../stores/huddleState';
 import { CallManager } from './CallManager';
 import { MobileBlobStorageAdapter } from '../storage/MobileBlobStorageAdapter';
+import { NotificationService } from '../native/notifications';
+import {
+  prepareNotification,
+  type InboundEvent,
+  type NotificationViewState,
+} from './notificationPolicy';
 
 interface WorkspaceStatePayload {
   type: 'workspace-state';
@@ -274,6 +281,18 @@ export class MobileController {
 
   readonly stores = appState;
 
+  /** In-app notifications (local notifications on native, Notification API on web). */
+  readonly notifications = new NotificationService();
+
+  /**
+   * What the user is currently looking at, fed in by the UI layer. Used to
+   * suppress notifications for the chat that is already on-screen.
+   */
+  private viewState: NotificationViewState = {
+    activeChannelId: null,
+    isForeground: typeof document === 'undefined' ? true : !document.hidden,
+  };
+
   constructor() {
     const TransportClass = globalThis.__MockTransport ?? PeerJSTransport;
     this.transport = new TransportClass();
@@ -289,6 +308,30 @@ export class MobileController {
       getConnectedPeers: () => Array.from(this.readyPeers),
     });
     this.setupTransportHandlers();
+    this.setupIncomingCallNotifications();
+  }
+
+  /**
+   * Notify on a new incoming call. Subscribing to the store keeps CallManager
+   * untouched. We only fire on the rising edge (null/!id -> id) so re-renders
+   * don't re-notify, and we let the policy suppress it only if the user is
+   * already on that exact call channel in the foreground.
+   */
+  private setupIncomingCallNotifications(): void {
+    let lastFromPeerId: string | null = null;
+    incomingCall.subscribe((call) => {
+      const fromPeerId = call?.fromPeerId ?? null;
+      if (fromPeerId && fromPeerId !== lastFromPeerId && call) {
+        this.emitInboundNotification({
+          kind: 'call',
+          channelId: call.channelId,
+          senderName: this.getPeerDisplayName(call.fromPeerId),
+          preview: 'Incoming call',
+          conversationTitle: this.getPeerDisplayName(call.fromPeerId),
+        });
+      }
+      lastFromPeerId = fromPeerId;
+    });
   }
 
   async init(options: MobileInitOptions = {}): Promise<void> {
@@ -914,6 +957,48 @@ export class MobileController {
         } satisfies MessageReceiptPayload);
       }
     }
+  }
+
+  /**
+   * Fed by the UI layer so the controller knows what the user is looking at.
+   * Notifications are suppressed for the chat that is currently on-screen, and
+   * opening a chat clears any pending notifications for it.
+   */
+  setViewState(next: Partial<NotificationViewState>): void {
+    const previousChannel = this.viewState.activeChannelId;
+    this.viewState = { ...this.viewState, ...next };
+
+    const nowOnChannel = this.viewState.activeChannelId;
+    if (nowOnChannel && nowOnChannel !== previousChannel && this.viewState.isForeground) {
+      void this.notifications.clearChannel(nowOnChannel);
+    }
+  }
+
+  /**
+   * Raise an in-app notification for a received event, honouring the
+   * "only when the chat is not on-screen" policy. Best-effort: never throws
+   * into the message-handling path.
+   */
+  private emitInboundNotification(event: InboundEvent): void {
+    try {
+      const prepared = prepareNotification(event, this.viewState);
+      if (!prepared) return;
+      void this.notifications.notify(prepared);
+    } catch {
+      // Notifications must never break message handling.
+    }
+  }
+
+  /** Build a short preview string for a received message (handles attachments). */
+  private notificationPreviewFor(message: PlaintextMessage, content: string): string {
+    const text = (content ?? '').trim();
+    if (text) return text;
+
+    const attachments = (message as PlaintextMessage & { attachments?: AttachmentMeta[] }).attachments;
+    if (Array.isArray(attachments) && attachments.length > 0) {
+      return attachments.length === 1 ? '📎 Attachment' : `📎 ${attachments.length} attachments`;
+    }
+    return 'New message';
   }
 
   private getDirectSyncWorkspaceId(peerId: string): string {
@@ -2128,6 +2213,17 @@ export class MobileController {
     await this.persistentStore.saveMessage(message);
     this.syncChannelMessages(channelId);
 
+    if (this.getEnvelopeMessageType(envelope) !== 'system') {
+      const channel = workspace.channels.find((c) => c.id === channelId);
+      this.emitInboundNotification({
+        kind: 'message',
+        channelId,
+        senderName: this.getPeerDisplayName(peerId, workspace.id),
+        preview: this.notificationPreviewFor(message, content),
+        conversationTitle: channel?.name ? `#${channel.name}` : 'New message',
+      });
+    }
+
     this.transport.send(peerId, {
       type: 'ack',
       channelId,
@@ -2191,6 +2287,16 @@ export class MobileController {
 
     await this.persistentStore.saveMessage(message);
     this.syncChannelMessages(channelId);
+
+    if (this.getEnvelopeMessageType(envelope) !== 'system') {
+      this.emitInboundNotification({
+        kind: 'dm',
+        channelId,
+        senderName: this.getPeerDisplayName(peerId),
+        preview: this.notificationPreviewFor(message, content),
+        conversationTitle: this.getPeerDisplayName(peerId),
+      });
+    }
 
     this.transport.send(peerId, {
       type: 'ack',

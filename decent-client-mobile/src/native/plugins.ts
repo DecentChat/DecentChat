@@ -46,6 +46,15 @@ type AppModule = {
   };
 };
 
+type LocalNotificationsModule = {
+  LocalNotifications: {
+    addListener: (
+      eventName: 'localNotificationActionPerformed',
+      listener: (action: { notification: { extra?: Record<string, unknown> } }) => void,
+    ) => Promise<unknown>;
+  };
+};
+
 const loadModule = async <T>(moduleName: string): Promise<T> =>
   (await import(/* @vite-ignore */ moduleName)) as T;
 
@@ -133,6 +142,25 @@ export async function setupNativePlugins(): Promise<void> {
         }),
       );
     });
+  } catch {
+    // no-op in non-capacitor environments
+  }
+
+  // Route taps on a delivered local notification back into the app so it can
+  // open the relevant chat (mirrors the web Notification onclick handler).
+  try {
+    const localNotifications = await loadModule<LocalNotificationsModule>('@capacitor/local-notifications');
+    await localNotifications.LocalNotifications.addListener(
+      'localNotificationActionPerformed',
+      (action) => {
+        const channelId = action?.notification?.extra?.channelId;
+        if (typeof channelId === 'string' && channelId) {
+          window.dispatchEvent(
+            new CustomEvent('app:notification-open', { detail: { channelId } }),
+          );
+        }
+      },
+    );
   } catch {
     // no-op in non-capacitor environments
   }

@@ -1,11 +1,13 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+  import { onMount } from 'svelte';
   import ScreenHeader from '../components/ScreenHeader.svelte';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import { activeWorkspaceId, myAlias, myPeerId, workspaces } from '../stores/appState';
   import { OnboardingController } from '../app/OnboardingController';
   import type { MobileController } from '../app/MobileController';
+  import type { NotificationPermission } from '../native/notifications';
 
   type Props = {
     controller: MobileController | null;
@@ -27,6 +29,26 @@
   let showSeedPhrase = $state(false);
   let revealSeedDialogOpen = $state(false);
   let deleteDialogOpen = $state(false);
+
+  let notificationsSupported = $state(false);
+  let notificationPermission = $state<NotificationPermission>('default');
+
+  onMount(() => {
+    void refreshNotificationState();
+  });
+
+  async function refreshNotificationState(): Promise<void> {
+    if (!controller) return;
+    notificationsSupported = await controller.notifications.isSupported();
+    if (notificationsSupported) {
+      notificationPermission = await controller.notifications.getPermission();
+    }
+  }
+
+  async function enableNotifications(): Promise<void> {
+    if (!controller) return;
+    notificationPermission = await controller.notifications.requestPermission();
+  }
 
   const resolvedAlias = $derived($myAlias || onboardingController.getAlias() || 'No alias set');
   const resolvedPeerId = $derived($myPeerId ?? '');
@@ -181,6 +203,35 @@
         </div>
       {/if}
     </section>
+
+    {#if notificationsSupported}
+      <section class="section" aria-label="Notifications">
+        <h3>Notifications</h3>
+        <div class="list">
+          {#if notificationPermission === 'granted'}
+            <div class="list-item static">
+              <span>Notifications enabled</span>
+              <span class="badge-on" aria-hidden="true">On</span>
+            </div>
+          {:else if notificationPermission === 'denied'}
+            <div class="list-item static">
+              <span>Notifications blocked</span>
+              <span class="badge-off" aria-hidden="true">Off</span>
+            </div>
+          {:else}
+            <button type="button" class="list-item" onclick={() => void enableNotifications()}>
+              <span>Enable notifications</span>
+              <span aria-hidden="true">›</span>
+            </button>
+          {/if}
+        </div>
+        {#if notificationPermission === 'denied'}
+          <p class="hint">You blocked notifications. Re-enable them in your device or browser settings.</p>
+        {:else}
+          <p class="hint">Get notified about new messages and calls when a chat isn't open.</p>
+        {/if}
+      </section>
+    {/if}
 
     <section class="section" aria-label="Workspaces">
       <h3>Workspaces</h3>
@@ -375,6 +426,37 @@
     color: var(--color-text-muted);
     font-size: 20px;
     line-height: 1;
+  }
+
+  .list-item.static {
+    cursor: default;
+  }
+
+  .badge-on,
+  .badge-off {
+    font-size: 13px !important;
+    font-weight: 700;
+    line-height: 1 !important;
+    padding: 4px 10px;
+    border-radius: var(--radius-pill);
+  }
+
+  .badge-on {
+    color: var(--color-success) !important;
+    background: rgba(46, 204, 113, 0.12);
+  }
+
+  .badge-off {
+    color: #ff8f86 !important;
+    background: rgba(255, 143, 134, 0.12);
+  }
+
+  .hint {
+    margin: var(--space-2) 0 0;
+    padding: 0 var(--space-4);
+    color: var(--color-text-muted);
+    font-size: 13px;
+    line-height: 1.4;
   }
 
   .seed-phrase {

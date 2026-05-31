@@ -197,6 +197,7 @@
   function openChannel(channelId: string): void {
     chatNavDirection = 'forward';
     activeChannelId = channelId;
+    controller?.setViewState({ activeChannelId: channelId });
     void controller?.markChannelRead(channelId);
   }
 
@@ -210,6 +211,7 @@
 
     chatNavDirection = 'back';
     activeChannelId = null;
+    controller?.setViewState({ activeChannelId: null });
   }
 
   function handleTabSelect(tabId: string): void {
@@ -410,9 +412,24 @@
     if (onboardingState !== 'ready') return;
 
     const payload = event as CustomEvent<{ isActive?: boolean }>;
-    if (!payload.detail?.isActive) return;
+    const isActive = payload.detail?.isActive === true;
+    controller?.setViewState({ isForeground: isActive });
+    if (!isActive) return;
 
     void controller?.refresh();
+  }
+
+  function handleVisibilityChange(): void {
+    if (onboardingState !== 'ready') return;
+    controller?.setViewState({ isForeground: !document.hidden });
+  }
+
+  function handleNotificationOpen(event: Event): void {
+    const payload = event as CustomEvent<{ channelId?: string }>;
+    const channelId = payload.detail?.channelId;
+    if (!channelId) return;
+    activeTab = 'chats';
+    openChannel(channelId);
   }
 
   onMount(() => {
@@ -426,11 +443,15 @@
 
     window.addEventListener('native:back-button', handleNativeBack as EventListener);
     window.addEventListener('native:app-state', handleAppState as EventListener);
+    window.addEventListener('app:notification-open', handleNotificationOpen as EventListener);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
   });
 
   onDestroy(() => {
     window.removeEventListener('native:back-button', handleNativeBack as EventListener);
     window.removeEventListener('native:app-state', handleAppState as EventListener);
+    window.removeEventListener('app:notification-open', handleNotificationOpen as EventListener);
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
   });
 </script>
 
