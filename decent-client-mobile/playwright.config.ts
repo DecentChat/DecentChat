@@ -2,6 +2,10 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: './tests',
+  // Only Playwright specs (*.spec.ts). The tests/unit/*.test.ts files import
+  // `bun:test` and are run by `bun test`; Playwright's Node ESM loader cannot
+  // resolve the `bun:` scheme and would abort the whole run if it collected them.
+  testMatch: '**/*.spec.ts',
   fullyParallel: false,
   retries: 0,
   workers: 1,
