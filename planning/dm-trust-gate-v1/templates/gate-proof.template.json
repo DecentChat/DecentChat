@@ -1,0 +1,13 @@
+{
+  "artifact_name": "",
+  "build_id": "",
+  "checklist_ref": "planning/DM-TRUST-RELEASE-CHECKLIST.md",
+  "state_definitions_ref": "planning/DM-STATE-DEFINITIONS.md",
+  "gates": {
+    "target_resolution": { "pass": false, "evidence": [] },
+    "send_acceptance": { "pass": false, "evidence": [] },
+    "transport_evidence": { "pass": false, "evidence": [] },
+    "recipient_ingest": { "pass": false, "evidence": [] },
+    "reply_path": { "pass": false, "evidence": [] }
+  }
+}
