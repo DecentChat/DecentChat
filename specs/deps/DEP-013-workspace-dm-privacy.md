@@ -4,9 +4,10 @@
 Number:  DEP-013
 Title:   Workspace DM Privacy Preference (Invite-Time Allow/Disallow)
 Author:  Alex + Xena
-Status:  Draft
+Status:  Active
 Type:    Application
 Created: 2026-03-06
+Verified: 2026-04-13 (ALE-1173) — receiver-side enforcement confirmed in ChatController + unit tests
 Requires: DEP-007 (workspace-state sync)
 ```
 
