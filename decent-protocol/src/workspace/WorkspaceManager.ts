@@ -5,11 +5,20 @@
  * No server involved.
  */
 
-import type { Workspace, WorkspaceMember, Channel, WorkspacePermissions, WorkspaceBan, ChannelAccessPolicy } from './types';
+import type {
+  Workspace,
+  WorkspaceMember,
+  Channel,
+  WorkspacePermissions,
+  WorkspaceBan,
+  ChannelAccessPolicy,
+  PeerCapabilitySet,
+} from './types';
 import { DEFAULT_WORKSPACE_PERMISSIONS } from './types';
 
 export class WorkspaceManager {
   private workspaces = new Map<string, Workspace>();
+  private connectedPeerIdsResolver?: () => Iterable<string>;
 
   // === Workspace CRUD ===
 
@@ -48,6 +57,7 @@ export class WorkspaceManager {
       workspaceId: workspace.id,
       name: 'general',
       type: 'channel',
+      deliveryContract: 'bounded-gossip-v1',
       members: [myPeerId],
       accessPolicy: { mode: 'public-workspace' },
       createdBy: myPeerId,
@@ -66,6 +76,106 @@ export class WorkspaceManager {
 
   getAllWorkspaces(): Workspace[] {
     return Array.from(this.workspaces.values());
+  }
+
+  /**
+   * Register a resolver for currently connected peer IDs.
+   * The resolver is intentionally ephemeral runtime state and is not persisted.
+   */
+  setConnectedPeerIdsResolver(resolver?: (() => Iterable<string>) | null): void {
+    this.connectedPeerIdsResolver = typeof resolver === 'function' ? resolver : undefined;
+  }
+
+  /**
+   * Return a bounded list of currently connected peers that are members of the workspace.
+   * Exclusions are applied before bounding.
+   */
+  getBoundedRelayPeers(
+    workspaceId: string,
+    excludePeerIds: Iterable<string> = [],
+    maxCount = Number.POSITIVE_INFINITY,
+  ): string[] {
+    const workspace = this.workspaces.get(workspaceId);
+    if (!workspace) return [];
+
+    const normalizedCap = Number.isFinite(maxCount)
+      ? Math.max(0, Math.floor(maxCount))
+      : Number.MAX_SAFE_INTEGER;
+    if (normalizedCap === 0) return [];
+
+    const memberPeerIds = new Set<string>();
+    for (const member of workspace.members) {
+      if (typeof member.peerId === 'string' && member.peerId.length > 0) {
+        memberPeerIds.add(member.peerId);
+      }
+      if (Array.isArray(member.devices)) {
+        for (const device of member.devices) {
+          if (typeof device?.peerId === 'string' && device.peerId.length > 0) {
+            memberPeerIds.add(device.peerId);
+          }
+        }
+      }
+    }
+
+    const excluded = new Set<string>();
+    for (const peerId of excludePeerIds) {
+      if (typeof peerId === 'string' && peerId.length > 0) {
+        excluded.add(peerId);
+      }
+    }
+
+    const connectedPeerIds = this.connectedPeerIdsResolver?.() ?? [];
+    const selected: string[] = [];
+    const selectedSet = new Set<string>();
+    for (const peerId of connectedPeerIds) {
+      if (typeof peerId !== 'string' || peerId.length === 0) continue;
+      if (excluded.has(peerId)) continue;
+      if (!memberPeerIds.has(peerId)) continue;
+      if (selectedSet.has(peerId)) continue;
+      selectedSet.add(peerId);
+      selected.push(peerId);
+      if (selected.length >= normalizedCap) break;
+    }
+
+    return selected;
+  }
+
+  setPeerCapabilities(workspaceId: string, peerId: string, capabilities?: PeerCapabilitySet): void {
+    if (!peerId) return;
+    const workspace = this.workspaces.get(workspaceId);
+    if (!workspace) return;
+
+    if (!capabilities) {
+      if (workspace.peerCapabilities) {
+        delete workspace.peerCapabilities[peerId];
+        if (Object.keys(workspace.peerCapabilities).length === 0) {
+          delete workspace.peerCapabilities;
+        }
+      }
+      return;
+    }
+
+    if (!workspace.peerCapabilities) {
+      workspace.peerCapabilities = {};
+    }
+    workspace.peerCapabilities[peerId] = this.normalizePeerCapabilitySet(capabilities);
+  }
+
+  getPeerCapabilities(workspaceId: string, peerId: string): PeerCapabilitySet | undefined {
+    if (!peerId) return undefined;
+    const workspace = this.workspaces.get(workspaceId);
+    return workspace?.peerCapabilities?.[peerId];
+  }
+
+  clearPeerCapabilities(peerId: string): void {
+    if (!peerId) return;
+    for (const workspace of this.workspaces.values()) {
+      if (!workspace.peerCapabilities?.[peerId]) continue;
+      delete workspace.peerCapabilities[peerId];
+      if (Object.keys(workspace.peerCapabilities).length === 0) {
+        delete workspace.peerCapabilities;
+      }
+    }
   }
 
   deleteWorkspace(id: string, requesterId: string): boolean {
@@ -450,6 +560,7 @@ export class WorkspaceManager {
       workspaceId,
       name,
       type,
+      deliveryContract: this.resolveDeliveryContract({ type, accessPolicy }),
       members: members || workspace.members.map(m => m.peerId),
       accessPolicy,
       createdBy,
@@ -532,7 +643,7 @@ export class WorkspaceManager {
   }
 
   isPublicWorkspaceChannel(channel: Channel): boolean {
-    return channel.type === 'channel' && channel.accessPolicy?.mode === 'public-workspace';
+    return this.resolveDeliveryContract(channel) === 'bounded-gossip-v1';
   }
 
   isMemberAllowedInChannel(workspaceId: string, channelId: string, peerId: string): boolean {
@@ -607,6 +718,10 @@ export class WorkspaceManager {
       ? workspace.bans.filter((ban: any) => !!ban && typeof ban.peerId === 'string' && typeof ban.bannedBy === 'string' && typeof ban.bannedAt === 'number')
       : [];
 
+    for (const channel of workspace.channels) {
+      (channel as any).deliveryContract = this.resolveDeliveryContract(channel);
+    }
+
     this.workspaces.set(workspace.id, workspace);
   }
 
@@ -630,5 +745,45 @@ export class WorkspaceManager {
       code += chars.charAt(Math.floor(Math.random() * chars.length));
     }
     return code;
+  }
+
+  private normalizePeerCapabilitySet(capabilities: PeerCapabilitySet): PeerCapabilitySet {
+    const directoryShardPrefixes = (capabilities.directory?.shardPrefixes ?? [])
+      .map((value) => String(value || '').trim())
+      .filter((value) => value.length > 0);
+    const relayChannels = (capabilities.relay?.channels ?? [])
+      .map((value) => String(value || '').trim())
+      .filter((value) => value.length > 0);
+    const retentionDays = capabilities.archive?.retentionDays;
+
+    const normalized: PeerCapabilitySet = {};
+    if (directoryShardPrefixes.length > 0) {
+      normalized.directory = { shardPrefixes: [...new Set(directoryShardPrefixes)] };
+    }
+    if (relayChannels.length > 0) {
+      normalized.relay = { channels: [...new Set(relayChannels)] };
+    }
+    if (typeof retentionDays === 'number' && Number.isFinite(retentionDays)) {
+      normalized.archive = { retentionDays };
+    }
+    if (capabilities.archive && !normalized.archive) {
+      normalized.archive = {};
+    }
+    if (capabilities.presenceAggregator === true) {
+      normalized.presenceAggregator = true;
+    }
+    return normalized;
+  }
+
+  private resolveDeliveryContract(
+    channel: Pick<Channel, 'type'> & Partial<Pick<Channel, 'accessPolicy' | 'deliveryContract'>>,
+  ): 'direct-members-v1' | 'bounded-gossip-v1' {
+    if (channel.deliveryContract === 'direct-members-v1' || channel.deliveryContract === 'bounded-gossip-v1') {
+      return channel.deliveryContract;
+    }
+    if (channel.type === 'channel' && channel.accessPolicy?.mode === 'public-workspace') {
+      return 'bounded-gossip-v1';
+    }
+    return 'direct-members-v1';
   }
 }

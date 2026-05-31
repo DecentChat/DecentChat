@@ -22,6 +22,7 @@ describe('public channel policy groundwork', () => {
 
     expect(wm.isPublicWorkspaceChannel(general)).toBe(true);
     expect(general.accessPolicy?.mode).toBe('public-workspace');
+    expect(general.deliveryContract).toBe('bounded-gossip-v1');
   });
 
   test('adding a member to workspace does not append them into every public channel member array', () => {
@@ -65,8 +66,20 @@ describe('public channel policy groundwork', () => {
     const dm = wm.createDM(ws.id, 'alice', 'bob');
     expect(dm.success).toBe(true);
     expect(dm.channel?.accessPolicy?.mode).toBe('dm');
+    expect(dm.channel?.deliveryContract).toBe('direct-members-v1');
     expect(wm.isPublicWorkspaceChannel(dm.channel!)).toBe(false);
     expect(wm.isMemberAllowedInChannel(ws.id, dm.channel!.id, 'alice')).toBe(true);
     expect(wm.isMemberAllowedInChannel(ws.id, dm.channel!.id, 'bob')).toBe(true);
+  });
+
+  test('explicit-member channels keep direct-members delivery contract', () => {
+    const ws = wm.createWorkspace('Big Team', 'alice', 'Alice', 'alice-key');
+    wm.addMember(ws.id, makeMember('bob', 'Bob'));
+
+    const created = wm.createChannel(ws.id, 'private-ops', 'alice', 'channel', ['alice', 'bob']);
+
+    expect(created.success).toBe(true);
+    expect(created.channel?.accessPolicy?.mode).toBe('explicit');
+    expect(created.channel?.deliveryContract).toBe('direct-members-v1');
   });
 });

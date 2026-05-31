@@ -55,6 +55,12 @@ export const DEFAULT_WORKSPACE_PERMISSIONS: WorkspacePermissions = {
   revokedInviteIds: [],
 };
 
+/**
+ * Structured optional peer capability advertisement used during handshake and
+ * cached at workspace scope by peerId.
+ */
+export interface PeerCapabilitySet extends PeerCapabilities {}
+
 export interface WorkspaceBan {
   peerId: string;
   bannedBy: string;
@@ -113,6 +119,12 @@ export interface Channel {
   workspaceId: string;
   name: string;
   type: 'channel' | 'dm';
+  /**
+   * Delivery semantics for sender-side fanout.
+   * - `direct-members-v1`: direct fanout to explicit members/known recipients.
+   * - `bounded-gossip-v1`: bounded direct fanout + relay/gossip propagation.
+   */
+  deliveryContract: 'direct-members-v1' | 'bounded-gossip-v1';
   /**
    * Explicit membership list.
    * - Required for DMs
@@ -191,6 +203,7 @@ export type SyncMessage =
       member: WorkspaceMember;
       inviteId?: string;
       pexServers?: PEXServer[];
+      peerCapabilities?: PeerCapabilities;
       historySyncMode?: 'legacy' | 'paged';
       historyCapabilities?: HistorySyncCapabilities;
     }
@@ -198,7 +211,8 @@ export type SyncMessage =
   // Newer peers SHOULD send `snapshot` and keep `messageHistory` empty.
   | {
       type: 'join-accepted';
-      workspace: Workspace;
+      workspace?: Workspace;
+      shell?: WorkspaceShell;
       snapshot?: WorkspaceSnapshot;
       /** @deprecated kept for backward compatibility with older peers */
       messageHistory?: Record<string, any[]>;

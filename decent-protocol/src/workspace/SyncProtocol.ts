@@ -19,6 +19,7 @@ import type {
   HistoryReplicaHint,
   HistoryReplicaTier,
   HistorySyncCapabilities,
+  PeerCapabilities,
 } from './types';
 import { WorkspaceDeltaProtocol } from './WorkspaceDeltaProtocol';
 import { DirectoryProtocol } from './DirectoryProtocol';
@@ -59,6 +60,7 @@ export type SyncEvent =
 
 export class SyncProtocol {
   private static readonly HISTORY_PAGING_CAPABILITY = 'history-pages-v1';
+  private static readonly SHELL_JOIN_THRESHOLD = 100;
   private static readonly HISTORY_BOOTSTRAP_PAGE_SIZE = 25;
   private static readonly HISTORY_BOOTSTRAP_CHANNEL_LIMIT = 6;
   private static readonly HISTORY_BOOTSTRAP_TTL_MS = 15_000;
@@ -180,6 +182,7 @@ export class SyncProtocol {
     myMember: WorkspaceMember,
     inviteId?: string,
     options: {
+      peerCapabilities?: PeerCapabilities;
       historySyncMode?: 'legacy' | 'paged';
       historyCapabilities?: HistorySyncCapabilities;
     } = {},
@@ -190,6 +193,7 @@ export class SyncProtocol {
       member: myMember,
       inviteId,
       pexServers: this.serverDiscovery?.getHandshakeServers(),
+      peerCapabilities: options.peerCapabilities,
       historySyncMode: options.historySyncMode,
       historyCapabilities: options.historyCapabilities ?? this.defaultHistoryCapabilities(),
     };
@@ -408,14 +412,29 @@ export class SyncProtocol {
       return;
     }
 
+    const exportedWorkspace = this.workspaceManager.exportWorkspace(workspace.id)!;
+    const memberCount = exportedWorkspace.members.length;
+    const requestorSupportsShellJoin = msg.peerCapabilities?.shellJoin === true;
+    if (requestorSupportsShellJoin && memberCount > SyncProtocol.SHELL_JOIN_THRESHOLD) {
+      const shell = this.workspaceDelta.buildWorkspaceShell(workspace.id);
+      if (shell) {
+        const acceptMsg: SyncMessage = {
+          type: 'join-accepted',
+          shell,
+          pexServers: this.serverDiscovery?.getHandshakeServers(),
+        };
+        this.sendFn(fromPeerId, { type: 'workspace-sync', sync: acceptMsg });
+        this.onEvent({ type: 'member-joined', workspaceId: workspace.id, member: msg.member });
+        return;
+      }
+    }
+
     const historySyncMode = msg.historySyncMode;
     const shouldUsePagedHistory = historySyncMode === 'legacy'
       ? false
       : historySyncMode === 'paged'
         ? true
         : msg.historyCapabilities?.supportsPaged === true;
-
-    const exportedWorkspace = this.workspaceManager.exportWorkspace(workspace.id)!;
     const snapshot = await this.buildWorkspaceSnapshot(exportedWorkspace);
     const messageHistory = shouldUsePagedHistory ? {} : this.buildLegacyMessageHistory(workspace.id);
     const historyReplicaHints = shouldUsePagedHistory
@@ -447,14 +466,39 @@ export class SyncProtocol {
       this.serverDiscovery.mergeReceivedServers(msg.pexServers);
     }
 
-    const inviterMembership = msg.workspace.members.find((member) => member.peerId === fromPeerId);
+    if (msg.shell && !msg.workspace) {
+      const workspace = this.workspaceDelta.applyWorkspaceShell(this.workspaceManager, msg.shell);
+      this.onEvent({
+        type: 'workspace-joined',
+        workspace,
+        messageHistory: {},
+        snapshot: msg.snapshot,
+        historyReplicaHints: msg.historyReplicaHints,
+      });
+      if (msg.historyReplicaHints?.length) {
+        this.onEvent({
+          type: 'history-replica-hints',
+          workspaceId: workspace.id,
+          hints: msg.historyReplicaHints,
+        });
+      }
+      return;
+    }
+
+    if (!msg.workspace) {
+      console.warn(`Ignoring join-accepted from ${fromPeerId}: missing workspace and shell payload`);
+      return;
+    }
+
+    const workspace = msg.workspace;
+    const inviterMembership = workspace.members.find((member) => member.peerId === fromPeerId);
     if (!inviterMembership) {
       console.warn(`Ignoring join-accepted from ${fromPeerId}: sender not present in workspace membership`);
       return;
     }
 
     // Import full workspace snapshot from inviter (channels + members + permissions)
-    this.workspaceManager.importWorkspace(msg.workspace);
+    this.workspaceManager.importWorkspace(workspace);
 
     // Import message histories (with chain verification)
     for (const [channelId, messages] of Object.entries(msg.messageHistory || {})) {
@@ -462,12 +506,12 @@ export class SyncProtocol {
     }
 
     if (msg.historyReplicaHints?.length) {
-      this.applyHistoryReplicaHints(msg.workspace.id, msg.historyReplicaHints);
+      this.applyHistoryReplicaHints(workspace.id, msg.historyReplicaHints);
     }
 
     this.onEvent({
       type: 'workspace-joined',
-      workspace: msg.workspace,
+      workspace,
       messageHistory: msg.messageHistory || {},
       snapshot: msg.snapshot,
       historyReplicaHints: msg.historyReplicaHints,
@@ -476,12 +520,12 @@ export class SyncProtocol {
     if (msg.historyReplicaHints?.length) {
       this.onEvent({
         type: 'history-replica-hints',
-        workspaceId: msg.workspace.id,
+        workspaceId: workspace.id,
         hints: msg.historyReplicaHints,
       });
     }
 
-    this.maybeBootstrapRecentHistory(fromPeerId, msg.workspace.id, msg.messageHistory || {}, msg.historyCapabilities);
+    this.maybeBootstrapRecentHistory(fromPeerId, workspace.id, msg.messageHistory || {}, msg.historyCapabilities);
   }
 
   private handleWorkspaceShellRequest(fromPeerId: string, msg: Extract<SyncMessage, { type: 'workspace-shell-request' }>): void {
@@ -665,8 +709,12 @@ export class SyncProtocol {
 
     const existing = ws.channels.find((c: Channel) => c.id === msg.channel.id);
     if (!existing) {
-      ws.channels.push(msg.channel);
-      this.onEvent({ type: 'channel-created', workspaceId: ws.id, channel: msg.channel });
+      const normalizedChannel: Channel = {
+        ...msg.channel,
+        deliveryContract: this.resolveDeliveryContract(msg.channel),
+      };
+      ws.channels.push(normalizedChannel);
+      this.onEvent({ type: 'channel-created', workspaceId: ws.id, channel: normalizedChannel });
     }
   }
 
@@ -1045,6 +1093,18 @@ export class SyncProtocol {
       members: workspace.members.map((member) => ({ ...member })),
       snapshotAt: Date.now(),
     };
+  }
+
+  private resolveDeliveryContract(
+    channel: Partial<Pick<Channel, 'type' | 'accessPolicy' | 'deliveryContract'>>,
+  ): 'direct-members-v1' | 'bounded-gossip-v1' {
+    if (channel.deliveryContract === 'direct-members-v1' || channel.deliveryContract === 'bounded-gossip-v1') {
+      return channel.deliveryContract;
+    }
+    if (channel.type === 'channel' && channel.accessPolicy?.mode === 'public-workspace') {
+      return 'bounded-gossip-v1';
+    }
+    return 'direct-members-v1';
   }
 
   /**

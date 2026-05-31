@@ -2,6 +2,9 @@ import { OfflineQueue } from './OfflineQueue';
 import type {
   CustodyEnvelope,
   CustodyEnvelopeInput,
+  CustodyMessageDeliverySummary,
+  CustodyMessageRecipientDeliveryState,
+  CustodyMessageRecipientStatus,
   CustodyRecipientSummary,
   CustodyReconciliationResult,
   CustodySyncSummary,
@@ -100,6 +103,36 @@ export class CustodyStore {
     return [...(this.receiptLog.get(recipientPeerId) || [])];
   }
 
+  getMessageRecipientDeliveryState(opId: string, recipientPeerIds: string[]): CustodyMessageRecipientStatus[] {
+    const normalizedRecipients = this.normalizeRecipientPeerIds(recipientPeerIds);
+
+    return normalizedRecipients.map((peerId) => {
+      const receipts = this.receiptLog.get(peerId) || [];
+      const bestReceipt = this.pickBestReceiptForMessage(
+        receipts.filter((receipt) => receipt.opId === opId),
+      );
+
+      if (!bestReceipt) {
+        return { peerId, state: 'pending' };
+      }
+
+      return {
+        peerId,
+        state: this.mapReceiptKindToRecipientState(bestReceipt.kind),
+        receiptKind: bestReceipt.kind,
+        receiptId: bestReceipt.receiptId,
+        at: bestReceipt.timestamp,
+      };
+    });
+  }
+
+  async buildMessageDeliverySummary(opId: string, recipientPeerIds: string[]): Promise<CustodyMessageDeliverySummary> {
+    const normalizedRecipients = this.normalizeRecipientPeerIds(recipientPeerIds);
+    await Promise.all(normalizedRecipients.map((peerId) => this.getReceipts(peerId)));
+    const recipients = this.getMessageRecipientDeliveryState(opId, normalizedRecipients);
+    return this.toMessageDeliverySummary(opId, recipients);
+  }
+
   async buildRecipientSummary(recipientPeerId: string): Promise<CustodyRecipientSummary> {
     const envelopes = await this.listAllForRecipient(recipientPeerId);
     const byDomain: Partial<Record<SyncDomain, number>> = {};
@@ -151,6 +184,56 @@ export class CustodyStore {
     return {
       missingEnvelopeIds: [...localSet].filter((id) => !remoteSet.has(id)),
       extraEnvelopeIds: [...remoteSet].filter((id) => !localSet.has(id)),
+    };
+  }
+
+  private pickBestReceiptForMessage(receipts: DeliveryReceipt[]): DeliveryReceipt | undefined {
+    if (receipts.length === 0) return undefined;
+
+    return [...receipts].sort((a, b) => {
+      const statePriority = this.getReceiptStatePriority(b.kind) - this.getReceiptStatePriority(a.kind);
+      if (statePriority !== 0) return statePriority;
+      return b.timestamp - a.timestamp || b.receiptId.localeCompare(a.receiptId);
+    })[0];
+  }
+
+  private getReceiptStatePriority(kind: DeliveryReceipt['kind']): number {
+    if (kind === 'read') return 3;
+    if (kind === 'acknowledged') return 2;
+    if (kind === 'delivered') return 1;
+    return 0;
+  }
+
+  private mapReceiptKindToRecipientState(kind: DeliveryReceipt['kind']): CustodyMessageRecipientDeliveryState {
+    if (kind === 'read') return 'read';
+    if (kind === 'acknowledged') return 'acknowledged';
+    if (kind === 'delivered' || kind === 'stored') return 'delivered';
+    return 'pending';
+  }
+
+  private normalizeRecipientPeerIds(recipientPeerIds: string[]): string[] {
+    return Array.from(new Set(
+      (recipientPeerIds || []).filter((peerId): peerId is string => typeof peerId === 'string' && peerId.length > 0),
+    ));
+  }
+
+  private toMessageDeliverySummary(
+    opId: string,
+    recipients: CustodyMessageRecipientStatus[],
+  ): CustodyMessageDeliverySummary {
+    const acked = recipients.filter((recipient) => recipient.state === 'acknowledged' || recipient.state === 'read').length;
+    const read = recipients.filter((recipient) => recipient.state === 'read').length;
+    const delivered = recipients.filter((recipient) => recipient.state !== 'pending').length;
+    const pending = recipients.length - delivered;
+
+    return {
+      opId,
+      acked,
+      read,
+      delivered,
+      pending,
+      total: recipients.length,
+      recipients,
     };
   }
 

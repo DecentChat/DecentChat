@@ -207,13 +207,20 @@ function sanitizeSnapshot(snapshot: unknown, fallbackWorkspaceId: string): SyncM
 
     const channels = snapshot.channels
       .filter((channel): channel is Record<string, unknown> => isRecord(channel) && typeof channel.id === 'string')
-      .map((channel) => ({
-        id: channel.id as string,
-        name: typeof channel.name === 'string' ? channel.name : channel.id as string,
-        type: typeof channel.type === 'string' ? channel.type : 'channel',
-        createdAt: toFiniteNumber(channel.createdAt) ?? 0,
-        createdBy: typeof channel.createdBy === 'string' ? channel.createdBy : 'unknown',
-      }));
+      .map((channel) => {
+        const deliveryContract: 'direct-members-v1' | 'bounded-gossip-v1' | undefined =
+          channel.deliveryContract === 'direct-members-v1' || channel.deliveryContract === 'bounded-gossip-v1'
+          ? channel.deliveryContract
+          : undefined;
+        return {
+          id: channel.id as string,
+          name: typeof channel.name === 'string' ? channel.name : channel.id as string,
+          type: typeof channel.type === 'string' ? channel.type : 'channel',
+          ...(deliveryContract ? { deliveryContract } : {}),
+          createdAt: toFiniteNumber(channel.createdAt) ?? 0,
+          createdBy: typeof channel.createdBy === 'string' ? channel.createdBy : 'unknown',
+        };
+      });
 
     return {
       ...base,

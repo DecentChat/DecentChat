@@ -256,4 +256,108 @@ describe('CustodyStore', () => {
     await persistent2.close();
   });
 
+  test('buildMessageDeliverySummary returns acked/total and per-recipient states', async () => {
+    const store = new CustodyStore();
+
+    await store.recordReceipt({
+      receiptId: 'r-delivered-a',
+      kind: 'delivered',
+      opId: 'op-summary',
+      recipientPeerId: 'peer-a',
+      timestamp: 100,
+    });
+    await store.recordReceipt({
+      receiptId: 'r-ack-a',
+      kind: 'acknowledged',
+      opId: 'op-summary',
+      recipientPeerId: 'peer-a',
+      timestamp: 110,
+    });
+    await store.recordReceipt({
+      receiptId: 'r-read-b',
+      kind: 'read',
+      opId: 'op-summary',
+      recipientPeerId: 'peer-b',
+      timestamp: 120,
+    });
+    await store.recordReceipt({
+      receiptId: 'r-other-op',
+      kind: 'acknowledged',
+      opId: 'op-other',
+      recipientPeerId: 'peer-c',
+      timestamp: 130,
+    });
+
+    const summary = await store.buildMessageDeliverySummary('op-summary', ['peer-a', 'peer-b', 'peer-c']);
+
+    expect(summary.opId).toBe('op-summary');
+    expect(summary.acked).toBe(2);
+    expect(summary.read).toBe(1);
+    expect(summary.delivered).toBe(2);
+    expect(summary.pending).toBe(1);
+    expect(summary.total).toBe(3);
+    expect(summary.recipients).toEqual([
+      {
+        peerId: 'peer-a',
+        state: 'acknowledged',
+        receiptKind: 'acknowledged',
+        receiptId: 'r-ack-a',
+        at: 110,
+      },
+      {
+        peerId: 'peer-b',
+        state: 'read',
+        receiptKind: 'read',
+        receiptId: 'r-read-b',
+        at: 120,
+      },
+      {
+        peerId: 'peer-c',
+        state: 'pending',
+      },
+    ]);
+  });
+
+  test('getMessageRecipientDeliveryState returns per-recipient state query data', async () => {
+    const store = new CustodyStore();
+
+    await store.recordReceipt({
+      receiptId: 'r-ack-a',
+      kind: 'acknowledged',
+      opId: 'op-query',
+      recipientPeerId: 'peer-a',
+      timestamp: 110,
+    });
+    await store.recordReceipt({
+      receiptId: 'r-read-b',
+      kind: 'read',
+      opId: 'op-query',
+      recipientPeerId: 'peer-b',
+      timestamp: 120,
+    });
+
+    const recipients = store.getMessageRecipientDeliveryState('op-query', ['peer-a', 'peer-b', 'peer-c']);
+
+    expect(recipients).toEqual([
+      {
+        peerId: 'peer-a',
+        state: 'acknowledged',
+        receiptKind: 'acknowledged',
+        receiptId: 'r-ack-a',
+        at: 110,
+      },
+      {
+        peerId: 'peer-b',
+        state: 'read',
+        receiptKind: 'read',
+        receiptId: 'r-read-b',
+        at: 120,
+      },
+      {
+        peerId: 'peer-c',
+        state: 'pending',
+      },
+    ]);
+  });
+
 });

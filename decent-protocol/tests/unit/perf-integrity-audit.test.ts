@@ -25,6 +25,7 @@ function makeWorkspace(): Workspace {
         workspaceId: 'ws-1',
         name: 'general',
         type: 'channel',
+        deliveryContract: 'direct-members-v1',
         members: ['peer-1', 'peer-2'],
         createdBy: 'peer-1',
         createdAt: 1,

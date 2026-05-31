@@ -180,6 +180,59 @@ describe('DirectoryProtocol', () => {
       expect(entry.shard.replicaPeerIds).toEqual(['replica-a', 'replica-b']);
     }
   });
+
+  test('returns exactly 50 members with nextCursor for workspaces over 50 members', () => {
+    for (let idx = 1; idx <= 75; idx += 1) {
+      const suffix = String(idx).padStart(3, '0');
+      const peerId = `member-${suffix}`;
+      wm.addMember(workspaceId, {
+        peerId,
+        alias: `Member ${suffix}`,
+        publicKey: `${peerId}-pk`,
+        joinedAt: idx + 20,
+        role: 'member',
+      });
+    }
+
+    const expectedTotal = wm.getWorkspace(workspaceId)?.members.length;
+    const page = protocol.getMemberPage(workspaceId, { pageSize: 50 });
+    expect(page.members).toHaveLength(50);
+    expect(page.nextCursor).toBeDefined();
+    expect(page.total).toBe(expectedTotal);
+  });
+
+  test('sequential page requests cover all members without duplication', () => {
+    for (let idx = 1; idx <= 75; idx += 1) {
+      const suffix = String(idx).padStart(3, '0');
+      const peerId = `member-${suffix}`;
+      wm.addMember(workspaceId, {
+        peerId,
+        alias: `Member ${suffix}`,
+        publicKey: `${peerId}-pk`,
+        joinedAt: idx + 20,
+        role: 'member',
+      });
+    }
+
+    const seenPeerIds = new Set<string>();
+    const expectedTotal = wm.getWorkspace(workspaceId)?.members.length;
+    let cursor: string | undefined;
+    let pageCount = 0;
+
+    do {
+      const page = protocol.getMemberPage(workspaceId, { pageSize: 50, cursor });
+      pageCount += 1;
+      expect(page.total).toBe(expectedTotal);
+      for (const item of page.members) {
+        expect(seenPeerIds.has(item.peerId)).toBe(false);
+        seenPeerIds.add(item.peerId);
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+
+    expect(pageCount).toBe(2);
+    expect(seenPeerIds.size).toBe(expectedTotal);
+  });
 });
 
 describe('SyncProtocol directory messages', () => {

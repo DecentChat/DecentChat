@@ -128,6 +128,7 @@ function simulateWorkspaceStateSync(
           workspaceId: localWs.id,
           name: remoteCh.name,
           type: (remoteCh.type || 'channel') as 'channel' | 'dm',
+          deliveryContract: remoteCh.type === 'channel' ? 'bounded-gossip-v1' : 'direct-members-v1',
           members: [],
           createdBy: senderPeerId,
           createdAt: Date.now(),

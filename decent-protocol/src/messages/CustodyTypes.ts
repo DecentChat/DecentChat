@@ -29,6 +29,30 @@ export interface DeliveryReceipt {
   metadata?: Record<string, unknown>;
 }
 
+export type CustodyMessageRecipientDeliveryState =
+  | 'pending'
+  | 'delivered'
+  | 'acknowledged'
+  | 'read';
+
+export interface CustodyMessageRecipientStatus {
+  peerId: string;
+  state: CustodyMessageRecipientDeliveryState;
+  receiptKind?: DeliveryReceipt['kind'];
+  receiptId?: string;
+  at?: number;
+}
+
+export interface CustodyMessageDeliverySummary {
+  opId: string;
+  acked: number;
+  read: number;
+  delivered: number;
+  pending: number;
+  total: number;
+  recipients: CustodyMessageRecipientStatus[];
+}
+
 
 export interface CustodySyncSummary {
   recipientPeerId: string;

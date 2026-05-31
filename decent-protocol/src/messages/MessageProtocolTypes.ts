@@ -1,6 +1,7 @@
 import type { MessageMetadata } from './types';
 import type { RatchetMessage, SerializedRatchetState } from '../crypto/DoubleRatchet';
 import type { PreKeyBundle, PersistedLocalPreKeyState, PreKeySessionInitPayload } from './PreKeyTypes';
+import type { PeerCapabilitySet } from '../workspace/types';
 
 export type EnvelopeMetadata = MessageMetadata;
 
@@ -58,6 +59,8 @@ export interface HandshakeData {
   signingPublicKey?: string;
   /** Advertise support for pre-key bundle based bootstrap. */
   preKeySupport?: boolean;
+  /** Structured optional capabilities advertised by this peer. */
+  peerCapabilities?: PeerCapabilitySet;
 }
 
 /** Persistence interface for ratchet + pre-key state. */

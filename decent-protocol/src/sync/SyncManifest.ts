@@ -69,6 +69,7 @@ export type ChannelManifestSnapshot = {
     id: string;
     name: string;
     type: string;
+    deliveryContract?: 'direct-members-v1' | 'bounded-gossip-v1';
     createdAt: number;
     createdBy: string;
   }>;

@@ -28,6 +28,8 @@ export interface MemberDirectoryPage {
   workspaceId: string;
   pageSize: number;
   members: MemberSummary[];
+  /** Total members in scope (workspace-wide or shard-scoped if shardPrefix is set). */
+  total?: number;
   cursor?: string;
   nextCursor?: string;
   shardRef?: DirectoryShardRef;
@@ -143,6 +145,8 @@ export interface PeerCapabilities {
   relay?: { channels?: string[] };
   archive?: { retentionDays?: number };
   presenceAggregator?: boolean;
+  /** DEP-014 A4: peer supports shell-first join payloads for large workspaces */
+  shellJoin?: boolean;
 }
 
 export interface CompanySimProfile {

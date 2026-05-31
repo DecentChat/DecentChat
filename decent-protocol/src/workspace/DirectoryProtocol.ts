@@ -27,7 +27,7 @@ export class DirectoryProtocol {
   getMemberPage(workspaceId: string, opts: MemberPageRequestOptions = {}): MemberDirectoryPage {
     const workspace = this.workspaceManager.getWorkspace(workspaceId);
     if (!workspace) {
-      return { workspaceId, pageSize: this.clampPageSize(opts.pageSize), members: [] };
+      return { workspaceId, pageSize: this.clampPageSize(opts.pageSize), members: [], total: 0 };
     }
 
     const pageSize = this.clampPageSize(opts.pageSize);
@@ -49,6 +49,7 @@ export class DirectoryProtocol {
     const page: MemberDirectoryPage = {
       workspaceId,
       pageSize,
+      total: members.length,
       cursor: opts.cursor,
       nextCursor: hasMore && pageMembers.length > 0 ? this.memberCursor(pageMembers[pageMembers.length - 1]) : undefined,
       shardRef: opts.shardPrefix ? this.getShardRef(workspaceId, opts.shardPrefix, workspace.members) : undefined,

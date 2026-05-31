@@ -169,6 +169,7 @@ export type {
   HistoryReplicaSelectionPolicy,
   HistoryReplicaHint,
   HistorySyncCapabilities,
+  PeerCapabilitySet,
   PeerCapabilities,
 } from './workspace/types';
 export type {
@@ -219,6 +220,9 @@ export type {
   CustodyDeliveryState,
   SyncDomain,
   DeliveryReceipt,
+  CustodyMessageRecipientDeliveryState,
+  CustodyMessageRecipientStatus,
+  CustodyMessageDeliverySummary,
   CustodyEnvelope,
   CustodyEnvelopeInput,
   CustodyRecipientSummary,
