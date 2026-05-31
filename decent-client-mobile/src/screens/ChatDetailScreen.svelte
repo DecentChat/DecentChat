@@ -6,6 +6,8 @@
   import type { MessageDeliveryReceiptInfo } from 'decent-client-core';
   import ScreenHeader from '../components/ScreenHeader.svelte';
   import MessageInfoSheet from '../components/MessageInfoSheet.svelte';
+  import MediaLightbox from '../components/MediaLightbox.svelte';
+  import { isImageAttachment } from '../lib/attachments';
   import { messages, myPeerId, typingByChannel, workspaces } from '../stores/appState';
   import type { MobileController } from '../app/MobileController';
 
@@ -50,6 +52,9 @@
   let replyToMessageId = $state<string | null>(null);
   let messageInfoOpen = $state(false);
   let messageInfo = $state<MessageDeliveryReceiptInfo | null>(null);
+  let lightboxOpen = $state(false);
+  let lightboxSrc = $state<string | null>(null);
+  let lightboxCaption = $state<string | undefined>(undefined);
   let typingActive = $state(false);
   let typingTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -427,16 +432,35 @@
               {#if item.attachments.length > 0}
                 <div class="attachment-list" aria-label="Message attachments">
                   {#each item.attachments as attachment (attachment.id)}
-                    <button
-                      type="button"
-                      class="attachment"
-                      aria-label={`Open attachment ${attachment.name}`}
-                      disabled={!controller?.hasAttachmentData(attachment.id)}
-                      onclick={() => openAttachment(attachment.id)}
-                    >
-                      <span>📎 {attachment.name}</span>
-                      <small>{formatBytes(attachment.size)}</small>
-                    </button>
+                    {#if isImageReady(attachment)}
+                      {@const url = imageUrl(attachment.id)}
+                      {#if url}
+                        <button
+                          type="button"
+                          class="attachment-image"
+                          aria-label={`View image ${attachment.name}`}
+                          onclick={() => openImage(attachment.id, attachment.name)}
+                        >
+                          <img src={url} alt={attachment.name} loading="lazy" />
+                        </button>
+                      {/if}
+                    {:else if isImageAttachment(attachment)}
+                      <div class="attachment attachment-loading" aria-label={`Loading image ${attachment.name}`}>
+                        <span>🖼 {attachment.name}</span>
+                        <small>{formatBytes(attachment.size)} · loading…</small>
+                      </div>
+                    {:else}
+                      <button
+                        type="button"
+                        class="attachment"
+                        aria-label={`Open attachment ${attachment.name}`}
+                        disabled={!controller?.hasAttachmentData(attachment.id)}
+                        onclick={() => openAttachment(attachment.id)}
+                      >
+                        <span>📎 {attachment.name}</span>
+                        <small>{formatBytes(attachment.size)}</small>
+                      </button>
+                    {/if}
                   {/each}
                 </div>
               {/if}
@@ -517,6 +541,8 @@
 </section>
 
 <MessageInfoSheet open={messageInfoOpen} info={messageInfo} onClose={closeMessageInfo} />
+
+<MediaLightbox open={lightboxOpen} src={lightboxSrc} caption={lightboxCaption} onClose={closeImage} />
 
 <style>
   .chat-detail {

@@ -401,11 +401,24 @@ export class MobileController {
       pending.resolve(false);
     }
     this.pendingPreKeyBundleFetches.clear();
-
+    this.pendingPreKeyBundleFetches.clear();
+    this.revokeAttachmentObjectUrls();
     appState.typingByChannel.set({});
     this.transportReady = false;
     this.initialized = false;
-    this.updateConnectionState();
+  }
+
+  /** Release any object URLs created for attachment previews to avoid leaks. */
+  revokeAttachmentObjectUrls(): void {
+    for (const url of this.attachmentObjectUrls.values()) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Best-effort: revoking is cleanup only.
+      }
+    }
+    this.attachmentObjectUrls.clear();
+  }
   }
 
   async createWorkspace(name: string): Promise<Workspace | null> {
