@@ -3272,3 +3272,417 @@ index 00000000..5b7af567
 +    check_fn=check_decentchat_search_requirements,
 +    emoji="🔎",
 +)
+diff --git a/gateway/platforms/decentchat.py b/gateway/platforms/decentchat.py
+index 8100141c..84097555 100644
+--- a/gateway/platforms/decentchat.py
++++ b/gateway/platforms/decentchat.py
+@@ -126,6 +126,7 @@ class DecentChatAdapter(BasePlatformAdapter):
+         super().__init__(config, Platform.DECENTCHAT)
+         self._bridge_process: Optional[subprocess.Popen] = None
+         self._bridge_port: int = int(config.extra.get("bridge_port", 3001))
++        self._bridge_host: str = str(config.extra.get("bridge_host", "127.0.0.1")).strip() or "127.0.0.1"
+         self._bridge_script: str = config.extra.get(
+             "bridge_script", str(self._DEFAULT_BRIDGE_SCRIPT)
+         )
+@@ -256,6 +257,7 @@ class DecentChatAdapter(BasePlatformAdapter):
+                                 self._poll_task = asyncio.create_task(
+                                     self._poll_messages()
+                                 )
++                                self._watchdog_task = asyncio.create_task(self._bridge_watchdog())
+                                 return True
+                             else:
+                                 print(
+@@ -380,10 +382,12 @@ class DecentChatAdapter(BasePlatformAdapter):
+ 
+             # Start bridge-health watchdog. Polls /health periodically and
+             # respawns the bridge subprocess if it dies or if /health reports
+-            # `connected: false` for several consecutive checks. Skipped when
+-            # we're attached to an external (un-managed) bridge.
+-            if self._bridge_process is not None and self._bridge_cmd is not None:
+-                self._watchdog_task = asyncio.create_task(self._bridge_watchdog())
++            # `connected: false` for several consecutive checks.
++            #
++            # For external (un-managed) bridges, watchdog runs in probe-only
++            # mode: it detects/report unhealthy bridge state but does not
++            # attempt respawn.
++            self._watchdog_task = asyncio.create_task(self._bridge_watchdog())
+ 
+             # Kick off RAG index backfill in the background (non-blocking).
+             # New messages from the poll loop get embedded incrementally; the
+@@ -477,11 +481,25 @@ class DecentChatAdapter(BasePlatformAdapter):
+     #   - run when attached to an external bridge (self._bridge_process is
+     #     None) — in that case we assume the operator supervises it.
+ 
+-    WATCHDOG_POLL_INTERVAL = 30          # seconds between /health polls
++    WATCHDOG_POLL_INTERVAL = 30          # baseline seconds between /health polls
++    WATCHDOG_POLL_INTERVAL_MIN = 5       # unstable bridge → probe more frequently
++    WATCHDOG_POLL_INTERVAL_MAX = 60      # healthy bridge → back off probe frequency
++    WATCHDOG_POLL_RECOVERY_STEP = 5      # increase poll interval by this step on healthy checks
+     WATCHDOG_FAIL_THRESHOLD = 2          # consecutive failures → respawn
+     WATCHDOG_HEALTH_TIMEOUT = 5          # seconds per /health request
+     WATCHDOG_STARTUP_GRACE = 5           # seconds to let a fresh bridge settle
+     WATCHDOG_RESPAWN_READY_TIMEOUT = 30  # seconds to wait for a respawn to report healthy
++    WATCHDOG_MAX_RESPAWNS = 5            # hard cap on consecutive respawn attempts
++    WATCHDOG_RESPAWN_BACKOFF_BASE = 1    # exponential backoff base seconds
++    WATCHDOG_RESPAWN_BACKOFF_MAX = 30    # max backoff wait between respawns
++
++    def _watchdog_health_url(self) -> str:
++        host = str(getattr(self, "_bridge_host", "127.0.0.1")).strip() or "127.0.0.1"
++        return f"http://{host}:{self._bridge_port}/health"
++
++    def _watchdog_target_is_local(self) -> bool:
++        host = str(getattr(self, "_bridge_host", "127.0.0.1")).strip().lower()
++        return host in {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+ 
+     async def _bridge_watchdog(self) -> None:
+         """Periodic bridge-health watchdog. Runs until disconnect()."""
+@@ -495,26 +513,95 @@ class DecentChatAdapter(BasePlatformAdapter):
+             return
+ 
+         consecutive_failures = 0
+-        health_url = f"http://127.0.0.1:{self._bridge_port}/health"
++        consecutive_respawns = 0
++        poll_interval = float(self.WATCHDOG_POLL_INTERVAL)
++        health_url = self._watchdog_health_url()
++
++        managed_bridge = (
++            self._bridge_process is not None
++            and self._bridge_cmd is not None
++            and self._bridge_cwd is not None
++        )
++        probe_only_mode = (not managed_bridge) or (not self._watchdog_target_is_local())
++        if probe_only_mode:
++            logger.info(
++                "[%s] Watchdog: probe-only mode active (target=%s, managed=%s)",
++                self.name,
++                health_url,
++                managed_bridge,
++            )
++
++        async def _respawn_or_escalate(respawn_reason: str) -> None:
++            nonlocal consecutive_respawns
++            nonlocal poll_interval
++
++            consecutive_respawns += 1
++            if consecutive_respawns > self.WATCHDOG_MAX_RESPAWNS:
++                max_attempts = self.WATCHDOG_MAX_RESPAWNS
++                message = (
++                    f"Watchdog reached max respawn limit ({max_attempts}) "
++                    f"for bridge target {health_url}; last reason: {respawn_reason}"
++                )
++                logger.error("[%s] %s", self.name, message)
++                try:
++                    if getattr(self, "_fatal_error_message", None) is None:
++                        self._set_fatal_error(
++                            "decentchat_watchdog_max_respawns",
++                            message,
++                            retryable=False,
++                        )
++                except Exception:
++                    pass
++                try:
++                    await self._notify_fatal_error()
++                except Exception:
++                    pass
++                raise RuntimeError(message)
++
++            backoff_seconds = min(
++                self.WATCHDOG_RESPAWN_BACKOFF_MAX,
++                self.WATCHDOG_RESPAWN_BACKOFF_BASE * (2 ** (consecutive_respawns - 1)),
++            )
++            if backoff_seconds > 0:
++                logger.warning(
++                    "[%s] Watchdog: respawn attempt %d/%d in %ss (reason: %s)",
++                    self.name,
++                    consecutive_respawns,
++                    self.WATCHDOG_MAX_RESPAWNS,
++                    backoff_seconds,
++                    respawn_reason,
++                )
++                await asyncio.sleep(backoff_seconds)
++
++            try:
++                await self._restart_bridge(reason=respawn_reason)
++            except Exception as err:
++                logger.exception("[%s] Watchdog: restart failed: %s", self.name, err)
++            poll_interval = float(self.WATCHDOG_POLL_INTERVAL_MIN)
+ 
+         while True:
+             try:
+-                await asyncio.sleep(self.WATCHDOG_POLL_INTERVAL)
++                await asyncio.sleep(poll_interval)
+             except asyncio.CancelledError:
+                 return
+ 
+             # Managed subprocess died outright — force immediate respawn.
+             proc = self._bridge_process
+             if proc is not None and proc.poll() is not None:
+-                logger.warning(
+-                    "[%s] Watchdog: bridge process exited (code %s) — respawning",
+-                    self.name,
+-                    proc.returncode,
+-                )
+-                try:
+-                    await self._restart_bridge(reason=f"process-exit code={proc.returncode}")
+-                except Exception as err:
+-                    logger.exception("[%s] Watchdog: restart after process-exit failed: %s", self.name, err)
++                exit_reason = f"process-exit code={proc.returncode}"
++                if probe_only_mode:
++                    logger.error(
++                        "[%s] Watchdog: bridge process exited (%s) in probe-only mode; not respawning",
++                        self.name,
++                        exit_reason,
++                    )
++                else:
++                    logger.warning(
++                        "[%s] Watchdog: bridge process exited (code %s) — respawning",
++                        self.name,
++                        proc.returncode,
++                    )
++                    await _respawn_or_escalate(exit_reason)
+                 consecutive_failures = 0
+                 continue
+ 
+@@ -547,12 +634,17 @@ class DecentChatAdapter(BasePlatformAdapter):
+ 
+             if hit:
+                 consecutive_failures += 1
++                poll_interval = max(
++                    float(self.WATCHDOG_POLL_INTERVAL_MIN),
++                    poll_interval / 2.0,
++                )
+                 logger.warning(
+-                    "[%s] Watchdog: /health unhealthy (%d/%d): %s",
++                    "[%s] Watchdog: /health unhealthy (%d/%d): %s (next poll in %.1fs)",
+                     self.name,
+                     consecutive_failures,
+                     self.WATCHDOG_FAIL_THRESHOLD,
+                     reason,
++                    poll_interval,
+                 )
+             else:
+                 if consecutive_failures > 0:
+@@ -562,17 +654,29 @@ class DecentChatAdapter(BasePlatformAdapter):
+                         consecutive_failures,
+                     )
+                 consecutive_failures = 0
++                consecutive_respawns = 0
++                poll_interval = min(
++                    float(self.WATCHDOG_POLL_INTERVAL_MAX),
++                    poll_interval + float(self.WATCHDOG_POLL_RECOVERY_STEP),
++                )
+ 
+             if consecutive_failures >= self.WATCHDOG_FAIL_THRESHOLD:
++                if probe_only_mode:
++                    logger.error(
++                        "[%s] Watchdog: bridge unhealthy for %d consecutive checks in probe-only mode "
++                        "(target=%s) — not respawning",
++                        self.name,
++                        consecutive_failures,
++                        health_url,
++                    )
++                    consecutive_failures = 0
++                    continue
+                 logger.error(
+                     "[%s] Watchdog: bridge unhealthy for %d consecutive checks — respawning",
+                     self.name,
+                     consecutive_failures,
+                 )
+-                try:
+-                    await self._restart_bridge(reason=f"health-fail: {reason}")
+-                except Exception as err:
+-                    logger.exception("[%s] Watchdog: restart failed: %s", self.name, err)
++                await _respawn_or_escalate(f"health-fail: {reason}")
+                 consecutive_failures = 0
+ 
+     async def _restart_bridge(self, reason: str) -> None:
+diff --git a/tests/gateway/test_decentchat_adapter.py b/tests/gateway/test_decentchat_adapter.py
+index 492471dc..01fc778f 100644
+--- a/tests/gateway/test_decentchat_adapter.py
++++ b/tests/gateway/test_decentchat_adapter.py
+@@ -32,11 +32,17 @@ def _make_watchdog_adapter():
+     # directly so the watchdog's f"[{self.name}]" log strings resolve.
+     adapter.platform = Platform.DECENTCHAT
+     adapter._bridge_port = 3001
++    adapter._bridge_host = "127.0.0.1"
+     adapter._bridge_process = None
+     adapter._bridge_cmd = ["node", "/tmp/fake-bridge.js"]
+     adapter._bridge_cwd = "/tmp"
+     adapter._bridge_log = None
+     adapter._bridge_log_fh = None
++    adapter._running = True
++    adapter._fatal_error_code = None
++    adapter._fatal_error_message = None
++    adapter._fatal_error_retryable = True
++    adapter._fatal_error_handler = None
+     return adapter
+ 
+ 
+@@ -328,3 +334,167 @@ class TestBridgeWatchdog:
+         assert restart_called["n"] == 1
+         assert restart_called["reason"] is not None
+         assert "connected=False" in restart_called["reason"]
++
++    def test_probe_only_mode_does_not_respawn_external_bridge(self):
++        """External/probe-only mode must report unhealthy bridge without
++        attempting respawn.
++        """
++        adapter = _make_watchdog_adapter()
++        adapter._bridge_process = None  # external bridge: no managed subprocess
++        adapter._bridge_cmd = None
++        adapter._bridge_cwd = None
++        adapter._bridge_host = "bridge.remote.internal"
++
++        restart_mock = AsyncMock()
++        adapter._restart_bridge = restart_mock
++
++        probe_iter = {"n": 0}
++
++        class _DownResp:
++            status = 200
++            async def json(self):
++                return {"status": "connecting", "connected": False}
++
++        class _DownSession:
++            async def __aenter__(self):
++                return self
++            async def __aexit__(self, *_):
++                return False
++            def get(self, *_args, **_kwargs):
++                probe_iter["n"] += 1
++                if probe_iter["n"] >= 3:
++                    raise asyncio.CancelledError()
++                return _AsyncCM(_DownResp())
++
++        fake_aiohttp = SimpleNamespace(
++            ClientError=Exception,
++            ClientTimeout=lambda total: total,
++            ClientSession=lambda: _DownSession(),
++        )
++
++        with patch.dict(sys.modules, {"aiohttp": fake_aiohttp}), \
++             patch("gateway.platforms.decentchat.asyncio.sleep", new=self._fast_sleep()):
++            try:
++                asyncio.run(adapter._bridge_watchdog())
++            except asyncio.CancelledError:
++                pass
++
++        restart_mock.assert_not_awaited()
++
++    def test_adaptive_poll_interval_shrinks_on_fail_and_recovers_on_success(self):
++        """Poll cadence should tighten after a failure and relax on healthy checks."""
++        adapter = _make_watchdog_adapter()
++        adapter.WATCHDOG_STARTUP_GRACE = 0
++        adapter.WATCHDOG_FAIL_THRESHOLD = 50  # prevent respawn branch in this test
++        adapter.WATCHDOG_POLL_INTERVAL = 8
++        adapter.WATCHDOG_POLL_INTERVAL_MIN = 2
++        adapter.WATCHDOG_POLL_INTERVAL_MAX = 10
++        adapter.WATCHDOG_POLL_RECOVERY_STEP = 2
++
++        sleep_calls = []
++
++        async def _record_sleep(t):
++            sleep_calls.append(t)
++            return None
++
++        probe_iter = {"n": 0}
++
++        class _OkResp:
++            status = 200
++            async def json(self):
++                return {"status": "connected", "connected": True}
++
++        class _ScriptedSession:
++            async def __aenter__(self):
++                return self
++            async def __aexit__(self, *_):
++                return False
++            def get(self, *_args, **_kwargs):
++                probe_iter["n"] += 1
++                if probe_iter["n"] == 1:
++                    raise OSError("simulated transient failure")
++                if probe_iter["n"] >= 4:
++                    raise asyncio.CancelledError()
++                return _AsyncCM(_OkResp())
++
++        fake_aiohttp = SimpleNamespace(
++            ClientError=Exception,
++            ClientTimeout=lambda total: total,
++            ClientSession=lambda: _ScriptedSession(),
++        )
++
++        with patch.dict(sys.modules, {"aiohttp": fake_aiohttp}), \
++             patch("gateway.platforms.decentchat.asyncio.sleep", new=_record_sleep):
++            try:
++                asyncio.run(adapter._bridge_watchdog())
++            except asyncio.CancelledError:
++                pass
++
++        # startup grace + loop sleeps should include adaptive cadence:
++        # 8s baseline -> 4s after failure -> 6s then 8s after recoveries.
++        assert 8 in sleep_calls
++        assert 4 in sleep_calls
++        assert 6 in sleep_calls
++
++    def test_exponential_backoff_applies_before_respawn(self):
++        """Respawn path should wait for backoff delay before restart."""
++        adapter = _make_watchdog_adapter()
++        adapter.WATCHDOG_STARTUP_GRACE = 0
++        adapter.WATCHDOG_POLL_INTERVAL = 0
++        adapter.WATCHDOG_POLL_INTERVAL_MIN = 0
++        adapter.WATCHDOG_RESPAWN_BACKOFF_BASE = 3
++        adapter.WATCHDOG_RESPAWN_BACKOFF_MAX = 30
++
++        fake_proc = MagicMock()
++        fake_proc.poll.return_value = 7
++        fake_proc.returncode = 7
++        adapter._bridge_process = fake_proc
++
++        sleep_calls = []
++
++        async def _record_sleep(t):
++            sleep_calls.append(t)
++            return None
++
++        async def fake_restart(*, reason):
++            _ = reason
++            raise asyncio.CancelledError()
++
++        adapter._restart_bridge = fake_restart
++
++        with patch("gateway.platforms.decentchat.asyncio.sleep", new=_record_sleep):
++            try:
++                asyncio.run(adapter._bridge_watchdog())
++            except asyncio.CancelledError:
++                pass
++
++        assert 3 in sleep_calls
++
++    def test_raises_when_max_respawns_exceeded(self):
++        """Watchdog should stop and escalate after max consecutive respawns."""
++        adapter = _make_watchdog_adapter()
++        adapter.WATCHDOG_STARTUP_GRACE = 0
++        adapter.WATCHDOG_POLL_INTERVAL = 0
++        adapter.WATCHDOG_POLL_INTERVAL_MIN = 0
++        adapter.WATCHDOG_MAX_RESPAWNS = 1
++        adapter.WATCHDOG_RESPAWN_BACKOFF_BASE = 0
++        adapter.WATCHDOG_RESPAWN_BACKOFF_MAX = 0
++
++        fake_proc = MagicMock()
++        fake_proc.poll.return_value = 9
++        fake_proc.returncode = 9
++        adapter._bridge_process = fake_proc
++
++        async def _failing_restart(*, reason):
++            _ = reason
++            raise OSError("simulated restart failure")
++
++        adapter._restart_bridge = _failing_restart
++        adapter._notify_fatal_error = AsyncMock()
++
++        with patch("gateway.platforms.decentchat.asyncio.sleep", new=self._fast_sleep()):
++            try:
++                asyncio.run(adapter._bridge_watchdog())
++                assert False, "Expected RuntimeError from max-respawn escalation"
++            except RuntimeError as err:
++                assert "max respawn limit" in str(err)
