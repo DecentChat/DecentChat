@@ -73,31 +73,18 @@ async function createWorkspace(page: Page, name: string): Promise<void> {
 }
 
 async function getInviteUrl(page: Page): Promise<string> {
-  const data = await page.evaluate(() => {
+  // Drive the real controller method so the e2e exercises the production
+  // invite-generation path (signed invite, signaling server read from the
+  // transport). The mock transport reports the relay URL via getSignalingStatus,
+  // so the embedded signal points at the test relay automatically.
+  const url = await page.evaluate(async () => {
     const ctrl = (globalThis as any).__decentChatMobileController;
-    const workspaces = ctrl.workspaceManager.getAllWorkspaces();
-    const activeWorkspaceId = ctrl.stores.activeWorkspaceId ? null : null;
-    const workspace = workspaces[0];
-    const myPeerId = (window as any).__svelte?.stores?.myPeerId || null;
-    const me = workspace.members[0];
-    return {
-      workspaceId: workspace.id,
-      workspaceName: workspace.name,
-      inviteCode: workspace.inviteCode,
-      peerId: me.peerId,
-      publicKey: me.publicKey,
-    };
+    const workspace = ctrl.workspaceManager.getAllWorkspaces()[0];
+    return ctrl.generateInviteURL(workspace.id);
   });
 
-  const params = new URLSearchParams();
-  params.set('signal', `localhost:${relay.port}`);
-  params.set('peer', data.peerId);
-  params.set('pk', data.publicKey);
-  params.set('name', data.workspaceName);
-  params.set('ws', data.workspaceId);
-  params.set('path', '/peerjs');
-
-  return `https://decentchat.app/join/${data.inviteCode}?${params.toString()}`;
+  if (!url) throw new Error('generateInviteURL returned an empty invite URL');
+  return url;
 }
 
 async function joinWorkspaceFromYouTab(page: Page, inviteUrl: string): Promise<void> {

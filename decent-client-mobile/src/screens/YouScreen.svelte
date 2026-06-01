@@ -26,6 +26,9 @@
   let joinInFlight = $state(false);
   let joinFeedback = $state<{ kind: 'success' | 'error'; message: string } | null>(null);
 
+  let inviteWorkspaceId = $state<string | null>(null);
+  let inviteFeedback = $state<{ kind: 'success' | 'error'; message: string } | null>(null);
+
   let showSeedPhrase = $state(false);
   let revealSeedDialogOpen = $state(false);
   let deleteDialogOpen = $state(false);
@@ -86,6 +89,37 @@
         kind: 'error',
         message: 'Failed to copy peer ID.',
       };
+    }
+  }
+
+  async function inviteToWorkspace(workspaceId: string): Promise<void> {
+    if (!controller || inviteWorkspaceId) return;
+
+    inviteWorkspaceId = workspaceId;
+    inviteFeedback = null;
+    try {
+      const url = await controller.generateInviteURL(workspaceId);
+      if (!url) {
+        inviteFeedback = {
+          kind: 'error',
+          message: 'Could not create an invite for this workspace.',
+        };
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(url);
+        inviteFeedback = { kind: 'success', message: 'Invite link copied.' };
+      } catch {
+        // Clipboard blocked (e.g. no permission) — still surface the link.
+        inviteFeedback = { kind: 'success', message: url };
+      }
+    } catch {
+      inviteFeedback = {
+        kind: 'error',
+        message: 'Failed to create invite.',
+      };
+    } finally {
+      inviteWorkspaceId = null;
     }
   }
 
@@ -241,12 +275,26 @@
         {:else}
           {#each workspaceList as workspace (workspace.id)}
             <article class="workspace-item" data-active={workspace.active}>
-              <h4>{workspace.name}</h4>
-              <p>{workspace.channels} channels • {workspace.members} members</p>
+              <div class="workspace-meta">
+                <h4>{workspace.name}</h4>
+                <p>{workspace.channels} channels • {workspace.members} members</p>
+              </div>
+              <button
+                type="button"
+                class="invite-button"
+                disabled={inviteWorkspaceId === workspace.id}
+                onclick={() => void inviteToWorkspace(workspace.id)}
+              >
+                {inviteWorkspaceId === workspace.id ? 'Creating…' : 'Invite'}
+              </button>
             </article>
           {/each}
         {/if}
       </div>
+
+      {#if inviteFeedback}
+        <p class="feedback" data-kind={inviteFeedback.kind}>{inviteFeedback.message}</p>
+      {/if}
 
       <label class="join-field" for="create-workspace-input">
         <span>Create workspace</span>
@@ -487,8 +535,32 @@
   }
 
   .workspace-item {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
     padding: var(--space-3) var(--space-4);
     border-bottom: 1px solid var(--color-divider);
+  }
+
+  .workspace-meta {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .invite-button {
+    flex-shrink: 0;
+    min-height: 36px;
+    padding: 0 var(--space-3);
+    border-radius: var(--radius-md);
+    border: 1px solid var(--color-accent);
+    background: transparent;
+    color: var(--color-accent);
+    font-size: 13px;
+    font-weight: 700;
+  }
+
+  .invite-button:disabled {
+    opacity: 0.45;
   }
 
   .workspace-item:last-child {

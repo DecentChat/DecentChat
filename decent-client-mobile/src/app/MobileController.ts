@@ -8,6 +8,8 @@ import {
   applyMessageReceipt,
   hashBlob,
   InviteURI,
+  signInvite,
+  DEFAULT_PUBLIC_SERVERS,
   MemoryContactStore,
   MemoryDirectConversationStore,
   MessageStore,
@@ -475,10 +477,16 @@ export class MobileController {
     if (inviterPeerId) {
       workspace.createdBy = inviterPeerId;
       if (!workspace.members.some((member) => member.peerId === inviterPeerId)) {
+        // In signed invites, `publicKey` is the inviter's ECDSA signing key and
+        // `transportPublicKey` is the ECDH encryption key. Prefer the transport
+        // key for the member record; fall back to `publicKey` for legacy invites
+        // where that field carried the transport key directly.
+        const inviterEncryptionKey =
+          parsed.inviteData?.transportPublicKey || parsed.inviteData?.publicKey || '';
         this.workspaceManager.addMember(workspace.id, {
           peerId: inviterPeerId,
-          alias: inviterPeerId.slice(0, 8),
-          publicKey: parsed.inviteData?.publicKey || '',
+          alias: parsed.inviteData?.inviterAlias?.trim() || inviterPeerId.slice(0, 8),
+          publicKey: inviterEncryptionKey,
           joinedAt: Date.now(),
           role: 'owner',
         });
@@ -518,6 +526,163 @@ export class MobileController {
     }
 
     return { success: true };
+  }
+
+  /**
+   * Build a shareable invite URL for a workspace the user can invite to.
+   *
+   * Mirrors the web client's ChatController.generateInviteURL: embeds the
+   * signaling server, the inviter's peer id + keys, workspace identity, a
+   * 7-day expiry (unless permanent), and an ECDSA signature so the joiner can
+   * verify the invite before connecting. Returns '' if the workspace is unknown
+   * or the user lacks invite permission.
+   */
+  async generateInviteURL(workspaceId: string, opts?: { permanent?: boolean }): Promise<string> {
+    const ws = this.workspaceManager.getWorkspace(workspaceId);
+    if (!ws) return '';
+
+    const myPeerId = get(appState.myPeerId);
+    if (!myPeerId) return '';
+
+    if (!this.workspaceManager.canInviteMembers(workspaceId, myPeerId)) {
+      return '';
+    }
+
+    const permanent = opts?.permanent === true;
+
+    const { host, port, secure, path } = this.resolveSignalingServerForInvite();
+
+    // Signed invites must embed the SIGNING public key (ECDSA), not the
+    // transport/encryption public key — otherwise signature verification fails
+    // on the receiving side. Fall back to the ECDH key only if signing key is
+    // unavailable (keeps older clients working).
+    const signingKeyPair = await this.keyStore.getECDSAKeyPair();
+    let inviteVerificationPublicKey: string | undefined =
+      this.mySigningPublicKey || this.myPublicKey || undefined;
+    if (signingKeyPair?.publicKey) {
+      try {
+        inviteVerificationPublicKey = await this.cryptoManager.exportPublicKey(signingKeyPair.publicKey);
+      } catch (err) {
+        console.warn('[MobileController] Failed to export signing public key for invite:', err);
+      }
+    }
+
+    const me = ws.members.find((member) => member.peerId === myPeerId);
+
+    // Up to 3 other known members for multi-peer join resilience.
+    const additionalPeers = ws.members
+      .map((member) => member.peerId)
+      .filter((peerId): peerId is string => !!peerId && peerId !== myPeerId)
+      .slice(0, 3);
+
+    const inviteData: InviteData = {
+      host,
+      port,
+      inviteCode: ws.inviteCode,
+      secure,
+      path,
+      fallbackServers: [],
+      turnServers: [],
+      peerId: myPeerId,
+      peers: additionalPeers.length > 0 ? additionalPeers : undefined,
+      publicKey: inviteVerificationPublicKey,
+      transportPublicKey: this.myPublicKey || undefined,
+      inviterAlias: this.getMyAlias(),
+      inviterIsBot: me?.isBot || undefined,
+      inviterAllowWorkspaceDMs: me?.allowWorkspaceDMs !== false,
+      workspaceName: ws.name || undefined,
+      workspaceId: ws.id,
+      expiresAt: permanent ? undefined : Date.now() + 7 * 24 * 60 * 60 * 1000,
+      maxUses: 0,
+      inviteId: this.createInviteId(),
+      inviterId: myPeerId,
+    };
+
+    if (signingKeyPair?.privateKey) {
+      try {
+        inviteData.signature = await signInvite(signingKeyPair.privateKey, inviteData);
+      } catch (err) {
+        console.warn('[MobileController] Failed to sign invite:', err);
+        // Continue without signature — backward compatible.
+      }
+    }
+
+    return this.buildInviteUrl(inviteData);
+  }
+
+  /**
+   * Resolve the signaling server to embed in an invite. Prefers the transport's
+   * live signaling status; falls back to localhost in dev and the default
+   * public PeerJS server in production (matching the transport's own default).
+   */
+  private resolveSignalingServerForInvite(): { host: string; port: number; secure: boolean; path: string } {
+    const transport = this.transport as PeerJSTransport & {
+      getSignalingStatus?: () => { url: string }[];
+    };
+
+    let url = '';
+    try {
+      const status = transport.getSignalingStatus?.() ?? [];
+      url = status[0]?.url || '';
+    } catch {
+      url = '';
+    }
+
+    if (!url) {
+      const hostname = this.currentHostname();
+      const isLocal = hostname === 'localhost' || hostname === '127.0.0.1';
+      url = isLocal ? 'ws://localhost:9000/peerjs' : (DEFAULT_PUBLIC_SERVERS[0] ?? 'wss://0.peerjs.com/peerjs');
+    }
+
+    const match = url.match(/^(wss?):\/\/([^:/]+)(?::(\d+))?(\/.*)?$/);
+    if (!match) {
+      return { host: '0.peerjs.com', port: 443, secure: true, path: '/peerjs' };
+    }
+    const [, protocol, matchedHost, portStr, matchedPath] = match;
+    const secure = protocol === 'wss';
+    const port = portStr ? Number.parseInt(portStr, 10) : (secure ? 443 : 80);
+    return {
+      host: matchedHost,
+      port,
+      secure,
+      path: matchedPath && matchedPath !== '/' ? matchedPath : '/peerjs',
+    };
+  }
+
+  /** Stable 12-char invite id (mirrors core createInviteId). */
+  private createInviteId(): string {
+    return crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+  }
+
+  /**
+   * Encode invite data into a shareable https URL. On localhost the scheme is
+   * downgraded to http so dev links open correctly.
+   */
+  private buildInviteUrl(inviteData: InviteData): string {
+    const hostname = this.currentHostname();
+    const isLocal = hostname === 'localhost' || hostname === '127.0.0.1';
+    const port = this.currentPort();
+    const webDomain = isLocal ? `${hostname}:${port}` : 'decentchat.app';
+    const url = InviteURI.encode(inviteData, webDomain);
+    return isLocal ? url.replace('https://', 'http://') : url;
+  }
+
+  /** Safely read window.location.hostname (may be absent in non-browser/test envs). */
+  private currentHostname(): string {
+    try {
+      return typeof window !== 'undefined' && window.location ? window.location.hostname : '';
+    } catch {
+      return '';
+    }
+  }
+
+  /** Safely read window.location.port (may be absent in non-browser/test envs). */
+  private currentPort(): string {
+    try {
+      return typeof window !== 'undefined' && window.location ? window.location.port : '';
+    } catch {
+      return '';
+    }
   }
 
   async addContact(contact: Contact | string): Promise<Contact | null> {
