@@ -1,0 +1,56 @@
+name: decentchat
+label: DecentChat
+kind: platform
+version: 1.0.0
+description: >
+  DecentChat P2P end-to-end encrypted chat adapter for Hermes Agent.
+  Runs a bundled Node.js bridge subprocess that speaks the DecentChat
+  protocol over WebRTC and exposes a local HTTP API; the Python adapter
+  long-polls it for inbound messages and POSTs replies. Optional voice
+  (STT in / TTS out) via the bridge. Also ships a semantic-search tool
+  over a local Ollama-embedded index of seen DecentChat messages.
+
+  Identity is a 12-word seed phrase (treat like a password). Access is
+  gated by workspace invites, so DECENTCHAT_ALLOW_ALL_USERS is generally
+  safe. Requires Node.js >= 18.
+author: DecentChat (github.com/DecentChat/DecentChat)
+requires_env:
+  - name: DECENTCHAT_SEED_PHRASE
+    description: "12-word seed phrase = the bot's DecentChat identity (keep secret)"
+    prompt: "DecentChat seed phrase"
+    password: true
+optional_env:
+  - name: DECENTCHAT_ALIAS
+    description: "Display name on the network (default: Hermes Agent)"
+    prompt: "DecentChat display name"
+    password: false
+  - name: DECENTCHAT_INVITES
+    description: "Comma-separated invite URLs/peer IDs to join on startup"
+    prompt: "DecentChat invite URL(s)"
+    password: false
+  - name: DECENTCHAT_SIGNALING_SERVER
+    description: "PeerJS signaling server (default: https://0.peerjs.com/)"
+    prompt: "Signaling server URL"
+    password: false
+  - name: DECENTCHAT_BRIDGE_PORT
+    description: "Local HTTP port for the bridge (default: 3001)"
+    prompt: "Bridge HTTP port"
+    password: false
+  - name: DECENTCHAT_DATA_DIR
+    description: "Absolute path for bridge data (default: ~/.hermes/decentchat/data)"
+    prompt: "Data directory (absolute path)"
+    password: false
+  - name: DECENTCHAT_ALLOWED_USERS
+    description: "Comma-separated peer IDs allowed to talk to the bot (allowlist)"
+    prompt: "Allowed peer IDs"
+    password: false
+  - name: DECENTCHAT_ALLOW_ALL_USERS
+    description: "Allow any peer in joined workspaces (safe: access is invite-gated)"
+    prompt: "Allow all peers? (true/false)"
+    password: false
+  - name: DECENTCHAT_HOME_CHANNEL
+    description: "Default workspace:channel for cron / notification delivery"
+    prompt: "Home channel (workspaceId:channelId)"
+    password: false
+provides_tools:
+  - decentchat_search

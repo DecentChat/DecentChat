@@ -7146,6 +7146,12 @@ class WorkspaceManager {
       writable: true,
       value: new Map
     });
+    Object.defineProperty(this, "connectedPeerIdsResolver", {
+      enumerable: true,
+      configurable: true,
+      writable: true,
+      value: undefined
+    });
   }
   createWorkspace(name, myPeerId, myAlias, myPublicKey, opts) {
     const workspaceId = opts?.workspaceId || this.generateId();
@@ -7188,6 +7194,92 @@ class WorkspaceManager {
   }
   getAllWorkspaces() {
     return Array.from(this.workspaces.values());
+  }
+  setConnectedPeerIdsResolver(resolver) {
+    this.connectedPeerIdsResolver = typeof resolver === "function" ? resolver : undefined;
+  }
+  getBoundedRelayPeers(workspaceId, excludePeerIds = [], maxCount = Number.POSITIVE_INFINITY) {
+    const workspace = this.workspaces.get(workspaceId);
+    if (!workspace)
+      return [];
+    const normalizedCap = Number.isFinite(maxCount) ? Math.max(0, Math.floor(maxCount)) : Number.MAX_SAFE_INTEGER;
+    if (normalizedCap === 0)
+      return [];
+    const memberPeerIds = new Set;
+    for (const member of workspace.members) {
+      if (typeof member.peerId === "string" && member.peerId.length > 0) {
+        memberPeerIds.add(member.peerId);
+      }
+      if (Array.isArray(member.devices)) {
+        for (const device of member.devices) {
+          if (typeof device?.peerId === "string" && device.peerId.length > 0) {
+            memberPeerIds.add(device.peerId);
+          }
+        }
+      }
+    }
+    const excluded = new Set;
+    for (const peerId of excludePeerIds) {
+      if (typeof peerId === "string" && peerId.length > 0) {
+        excluded.add(peerId);
+      }
+    }
+    const connectedPeerIds = this.connectedPeerIdsResolver?.() ?? [];
+    const selected = [];
+    const selectedSet = new Set;
+    for (const peerId of connectedPeerIds) {
+      if (typeof peerId !== "string" || peerId.length === 0)
+        continue;
+      if (excluded.has(peerId))
+        continue;
+      if (!memberPeerIds.has(peerId))
+        continue;
+      if (selectedSet.has(peerId))
+        continue;
+      selectedSet.add(peerId);
+      selected.push(peerId);
+      if (selected.length >= normalizedCap)
+        break;
+    }
+    return selected;
+  }
+  setPeerCapabilities(workspaceId, peerId, capabilities) {
+    if (!peerId)
+      return;
+    const workspace = this.workspaces.get(workspaceId);
+    if (!workspace)
+      return;
+    if (!capabilities) {
+      if (workspace.peerCapabilities) {
+        delete workspace.peerCapabilities[peerId];
+        if (Object.keys(workspace.peerCapabilities).length === 0) {
+          delete workspace.peerCapabilities;
+        }
+      }
+      return;
+    }
+    if (!workspace.peerCapabilities) {
+      workspace.peerCapabilities = {};
+    }
+    workspace.peerCapabilities[peerId] = this.normalizePeerCapabilitySet(capabilities);
+  }
+  getPeerCapabilities(workspaceId, peerId) {
+    if (!peerId)
+      return;
+    const workspace = this.workspaces.get(workspaceId);
+    return workspace?.peerCapabilities?.[peerId];
+  }
+  clearPeerCapabilities(peerId) {
+    if (!peerId)
+      return;
+    for (const workspace of this.workspaces.values()) {
+      if (!workspace.peerCapabilities?.[peerId])
+        continue;
+      delete workspace.peerCapabilities[peerId];
+      if (Object.keys(workspace.peerCapabilities).length === 0) {
+        delete workspace.peerCapabilities;
+      }
+    }
   }
   deleteWorkspace(id, requesterId) {
     const workspace = this.workspaces.get(id);
@@ -7589,6 +7681,28 @@ class WorkspaceManager {
     }
     return code;
   }
+  normalizePeerCapabilitySet(capabilities) {
+    const directoryShardPrefixes = (capabilities.directory?.shardPrefixes ?? []).map((value) => String(value || "").trim()).filter((value) => value.length > 0);
+    const relayChannels = (capabilities.relay?.channels ?? []).map((value) => String(value || "").trim()).filter((value) => value.length > 0);
+    const retentionDays = capabilities.archive?.retentionDays;
+    const normalized = {};
+    if (directoryShardPrefixes.length > 0) {
+      normalized.directory = { shardPrefixes: [...new Set(directoryShardPrefixes)] };
+    }
+    if (relayChannels.length > 0) {
+      normalized.relay = { channels: [...new Set(relayChannels)] };
+    }
+    if (typeof retentionDays === "number" && Number.isFinite(retentionDays)) {
+      normalized.archive = { retentionDays };
+    }
+    if (capabilities.archive && !normalized.archive) {
+      normalized.archive = {};
+    }
+    if (capabilities.presenceAggregator === true) {
+      normalized.presenceAggregator = true;
+    }
+    return normalized;
+  }
 }
 // ../decent-protocol/dist/workspace/WorkspaceDeltaProtocol.js
 class WorkspaceDeltaProtocol {
@@ -7819,7 +7933,7 @@ class DirectoryProtocol {
   getMemberPage(workspaceId, opts = {}) {
     const workspace = this.workspaceManager.getWorkspace(workspaceId);
     if (!workspace) {
-      return { workspaceId, pageSize: this.clampPageSize(opts.pageSize), members: [] };
+      return { workspaceId, pageSize: this.clampPageSize(opts.pageSize), members: [], total: 0 };
     }
     const pageSize = this.clampPageSize(opts.pageSize);
     const members = workspace.members.filter((member) => !opts.shardPrefix || this.shardPlanner.getShardPrefixForMember(member) === opts.shardPrefix).map((member) => this.toMemberSummary(member)).sort((a, b) => this.memberCursor(a).localeCompare(this.memberCursor(b)));
@@ -7833,6 +7947,7 @@ class DirectoryProtocol {
     const page = {
       workspaceId,
       pageSize,
+      total: members.length,
       cursor: opts.cursor,
       nextCursor: hasMore && pageMembers.length > 0 ? this.memberCursor(pageMembers[pageMembers.length - 1]) : undefined,
       shardRef: opts.shardPrefix ? this.getShardRef(workspaceId, opts.shardPrefix, workspace.members) : undefined,
@@ -8146,6 +8261,8 @@ Object.defineProperty(HistoryPageProtocol, "MAX_PAGE_SIZE", {
 });
 
 // ../decent-protocol/dist/workspace/SyncProtocol.js
+var EMPTY_NEGENTROPY_FINGERPRINT = "0".repeat(64);
+
 class SyncProtocol {
   constructor(workspaceManager, messageStore, sendFn, onEvent, myPeerId, serverDiscovery) {
     Object.defineProperty(this, "workspaceManager", {
@@ -8221,7 +8338,7 @@ class SyncProtocol {
   async handleMessage(fromPeerId, msg) {
     switch (msg.type) {
       case "join-request":
-        this.handleJoinRequest(fromPeerId, msg);
+        await this.handleJoinRequest(fromPeerId, msg);
         break;
       case "join-accepted":
         await this.handleJoinAccepted(fromPeerId, msg);
@@ -8412,7 +8529,7 @@ class SyncProtocol {
       return availableSet.has(peerId);
     });
   }
-  handleJoinRequest(fromPeerId, msg) {
+  async handleJoinRequest(fromPeerId, msg) {
     if (msg.pexServers && this.serverDiscovery) {
       this.serverDiscovery.mergeReceivedServers(msg.pexServers);
     }
@@ -8439,13 +8556,16 @@ class SyncProtocol {
       });
       return;
     }
-    const historySyncMode = this.resolveHistorySyncMode(msg, workspace);
-    const shouldUsePagedHistory = historySyncMode === "paged";
+    const historySyncMode = msg.historySyncMode;
+    const shouldUsePagedHistory = historySyncMode === "legacy" ? false : historySyncMode === "paged" ? true : msg.historyCapabilities?.supportsPaged === true;
+    const exportedWorkspace = this.workspaceManager.exportWorkspace(workspace.id);
+    const snapshot = await this.buildWorkspaceSnapshot(exportedWorkspace);
     const messageHistory = shouldUsePagedHistory ? {} : this.buildLegacyMessageHistory(workspace.id);
     const historyReplicaHints = shouldUsePagedHistory ? this.historyPageProtocol.buildReplicaHints(workspace.id) : undefined;
     const acceptMsg = {
       type: "join-accepted",
-      workspace: this.workspaceManager.exportWorkspace(workspace.id),
+      workspace: exportedWorkspace,
+      snapshot,
       messageHistory,
       pexServers: this.serverDiscovery?.getHandshakeServers(),
       historyReplicaHints,
@@ -8474,6 +8594,7 @@ class SyncProtocol {
       type: "workspace-joined",
       workspace: msg.workspace,
       messageHistory: msg.messageHistory || {},
+      snapshot: msg.snapshot,
       historyReplicaHints: msg.historyReplicaHints
     });
     if (msg.historyReplicaHints?.length) {
@@ -8769,7 +8890,7 @@ class SyncProtocol {
     for (const channel of channels) {
       if (!this.markPendingHistoryBootstrap(workspace.id, channel.id))
         continue;
-      const selectedPeer = this.selectHistoryPageSource(workspace.id, channel.id, "recent");
+      const selectedPeer = this.selectHistoryPageSource(workspace.id, channel.id, "recent", [fromPeerId]);
       const targetPeerId = selectedPeer && selectedPeer !== this.myPeerId ? selectedPeer : fromPeerId !== this.myPeerId ? fromPeerId : undefined;
       if (!targetPeerId) {
         this.clearPendingHistoryBootstrap(workspace.id, channel.id);
@@ -8928,6 +9049,32 @@ class SyncProtocol {
       }
     }
     return messageHistory;
+  }
+  async buildWorkspaceSnapshot(workspace) {
+    const channels = [];
+    for (const channel of workspace.channels) {
+      const messages = this.messageStore.getMessages(channel.id);
+      const negentropy = new Negentropy;
+      await negentropy.build(messages.map((message) => ({ id: message.id, timestamp: message.timestamp })));
+      const query = await negentropy.createQuery();
+      channels.push({
+        id: channel.id,
+        name: channel.name,
+        type: channel.type,
+        messageCount: messages.length,
+        headHash: await this.messageStore.getLastHash(channel.id),
+        negentropyFingerprint: query.ranges[0]?.fingerprint ?? EMPTY_NEGENTROPY_FINGERPRINT,
+        lastMessageAt: messages[messages.length - 1]?.timestamp ?? 0
+      });
+    }
+    return {
+      type: "workspace-snapshot",
+      workspaceId: workspace.id,
+      snapshotVersion: 1,
+      channels,
+      members: workspace.members.map((member) => ({ ...member })),
+      snapshotAt: Date.now()
+    };
   }
   handlePeerExchange(msg) {
     if (this.serverDiscovery && msg.servers) {
@@ -9913,6 +10060,29 @@ class CustodyStore {
     }
     return [...this.receiptLog.get(recipientPeerId) || []];
   }
+  getMessageRecipientDeliveryState(opId, recipientPeerIds) {
+    const normalizedRecipients = this.normalizeRecipientPeerIds(recipientPeerIds);
+    return normalizedRecipients.map((peerId) => {
+      const receipts = this.receiptLog.get(peerId) || [];
+      const bestReceipt = this.pickBestReceiptForMessage(receipts.filter((receipt) => receipt.opId === opId));
+      if (!bestReceipt) {
+        return { peerId, state: "pending" };
+      }
+      return {
+        peerId,
+        state: this.mapReceiptKindToRecipientState(bestReceipt.kind),
+        receiptKind: bestReceipt.kind,
+        receiptId: bestReceipt.receiptId,
+        at: bestReceipt.timestamp
+      };
+    });
+  }
+  async buildMessageDeliverySummary(opId, recipientPeerIds) {
+    const normalizedRecipients = this.normalizeRecipientPeerIds(recipientPeerIds);
+    await Promise.all(normalizedRecipients.map((peerId) => this.getReceipts(peerId)));
+    const recipients = this.getMessageRecipientDeliveryState(opId, normalizedRecipients);
+    return this.toMessageDeliverySummary(opId, recipients);
+  }
   async buildRecipientSummary(recipientPeerId) {
     const envelopes = await this.listAllForRecipient(recipientPeerId);
     const byDomain = {};
@@ -9951,6 +10121,52 @@ class CustodyStore {
     return {
       missingEnvelopeIds: [...localSet].filter((id) => !remoteSet.has(id)),
       extraEnvelopeIds: [...remoteSet].filter((id) => !localSet.has(id))
+    };
+  }
+  pickBestReceiptForMessage(receipts) {
+    if (receipts.length === 0)
+      return;
+    return [...receipts].sort((a, b) => {
+      const statePriority = this.getReceiptStatePriority(b.kind) - this.getReceiptStatePriority(a.kind);
+      if (statePriority !== 0)
+        return statePriority;
+      return b.timestamp - a.timestamp || b.receiptId.localeCompare(a.receiptId);
+    })[0];
+  }
+  getReceiptStatePriority(kind) {
+    if (kind === "read")
+      return 3;
+    if (kind === "acknowledged")
+      return 2;
+    if (kind === "delivered")
+      return 1;
+    return 0;
+  }
+  mapReceiptKindToRecipientState(kind) {
+    if (kind === "read")
+      return "read";
+    if (kind === "acknowledged")
+      return "acknowledged";
+    if (kind === "delivered" || kind === "stored")
+      return "delivered";
+    return "pending";
+  }
+  normalizeRecipientPeerIds(recipientPeerIds) {
+    return Array.from(new Set((recipientPeerIds || []).filter((peerId) => typeof peerId === "string" && peerId.length > 0)));
+  }
+  toMessageDeliverySummary(opId, recipients) {
+    const acked = recipients.filter((recipient) => recipient.state === "acknowledged" || recipient.state === "read").length;
+    const read = recipients.filter((recipient) => recipient.state === "read").length;
+    const delivered = recipients.filter((recipient) => recipient.state !== "pending").length;
+    const pending = recipients.length - delivered;
+    return {
+      opId,
+      acked,
+      read,
+      delivered,
+      pending,
+      total: recipients.length,
+      recipients
     };
   }
   normalizeEnvelope(input) {
@@ -18547,6 +18763,7 @@ function base64ToArrayBuffer2(base64) {
 // src/peer/SyncProtocol.ts
 var DEFAULT_CAPABILITY_WAIT_MS = 800;
 var DEFAULT_NEGENTROPY_BATCH_SIZE = 50;
+var EMPTY_NEGENTROPY_FINGERPRINT2 = "0".repeat(64);
 
 class SyncProtocol2 {
   workspaceManager;
@@ -18591,7 +18808,7 @@ class SyncProtocol2 {
         this.handleNegentropyMessageBatch(fromPeerId, msg);
         break;
       case "join-request":
-        this.handleJoinRequest(fromPeerId, msg);
+        await this.handleJoinRequest(fromPeerId, msg);
         break;
       case "join-accepted":
         await this.handleJoinAccepted(fromPeerId, msg);
@@ -18920,7 +19137,7 @@ class SyncProtocol2 {
     const msg = { type: "sync-request", workspaceId };
     this.sendFn(targetPeerId, { type: "workspace-sync", sync: msg });
   }
-  handleJoinRequest(fromPeerId, msg) {
+  async handleJoinRequest(fromPeerId, msg) {
     if (msg.pexServers && this.serverDiscovery) {
       this.serverDiscovery.mergeReceivedServers(msg.pexServers);
     }
@@ -18947,20 +19164,13 @@ class SyncProtocol2 {
       });
       return;
     }
-    const messageHistory = {};
-    for (const channel of workspace.channels) {
-      const msgs = this.messageStore.getMessages(channel.id);
-      if (msgs.length > 0) {
-        messageHistory[channel.id] = msgs.map((message) => {
-          const { content, ...safeMsg } = message;
-          return safeMsg;
-        });
-      }
-    }
+    const exportedWorkspace = this.workspaceManager.exportWorkspace(workspace.id);
+    const snapshot = await this.buildWorkspaceSnapshot(exportedWorkspace);
     const acceptMsg = {
       type: "join-accepted",
-      workspace: this.workspaceManager.exportWorkspace(workspace.id),
-      messageHistory,
+      workspace: exportedWorkspace,
+      snapshot,
+      messageHistory: {},
       pexServers: this.serverDiscovery?.getHandshakeServers()
     };
     this.sendFn(fromPeerId, { type: "workspace-sync", sync: acceptMsg });
@@ -18971,15 +19181,16 @@ class SyncProtocol2 {
       this.serverDiscovery.mergeReceivedServers(msg.pexServers);
     }
     this.workspaceManager.importWorkspace(msg.workspace);
-    for (const [channelId, messages] of Object.entries(msg.messageHistory)) {
+    const history = msg.messageHistory ?? {};
+    for (const [channelId, messages] of Object.entries(history)) {
       await this.mergeSyncedMessages(channelId, messages);
     }
     this.onEvent({
       type: "workspace-joined",
       workspace: msg.workspace,
-      messageHistory: msg.messageHistory
+      messageHistory: history,
+      snapshot: msg.snapshot
     });
-    console.log(`[decentchat-peer] handleJoinAccepted: triggering sync with ${fromPeerId} ws=${msg.workspace.id} allWs=${this.workspaceManager.getAllWorkspaces().map((w) => w.id).join(",")}`);
     this.startNegentropySyncSafely(fromPeerId, msg.workspace.id);
   }
   handleMemberJoined(msg) {
@@ -19068,6 +19279,32 @@ class SyncProtocol2 {
     if (this.serverDiscovery && msg.servers) {
       this.serverDiscovery.mergeReceivedServers(msg.servers);
     }
+  }
+  async buildWorkspaceSnapshot(workspace) {
+    const channels = [];
+    for (const channel of workspace.channels) {
+      const messages = this.messageStore.getMessages(channel.id);
+      const negentropy = new Negentropy;
+      await negentropy.build(messages.map((message) => ({ id: message.id, timestamp: message.timestamp })));
+      const query = await negentropy.createQuery();
+      channels.push({
+        id: channel.id,
+        name: channel.name,
+        type: channel.type,
+        messageCount: messages.length,
+        headHash: await this.messageStore.getLastHash(channel.id),
+        negentropyFingerprint: query.ranges[0]?.fingerprint ?? EMPTY_NEGENTROPY_FINGERPRINT2,
+        lastMessageAt: messages[messages.length - 1]?.timestamp ?? 0
+      });
+    }
+    return {
+      type: "workspace-snapshot",
+      workspaceId: workspace.id,
+      snapshotVersion: 1,
+      channels,
+      members: workspace.members.map((member) => ({ ...member })),
+      snapshotAt: Date.now()
+    };
   }
 }
 
@@ -20666,10 +20903,7 @@ class DecentChatNodePeer {
         this.handlePeerConnect(peerId2);
       };
       this.transport.onDisconnect = (peerId2) => {
-        this.opts.log?.info(`[decentchat-peer] peer disconnected: ${peerId2}`);
-        this.messageProtocol?.clearSharedSecret(peerId2);
-        this.inboundHandshakeAtByPeer.delete(peerId2);
-        this.decryptRecoveryAtByPeer.delete(peerId2);
+        this.handlePeerDisconnect(peerId2);
       };
       this.transport.onMessage = (fromPeerId, rawData) => {
         this.handlePeerMessage(fromPeerId, rawData);
@@ -21420,9 +21654,12 @@ class DecentChatNodePeer {
     }
     this.decryptRecoveryAtByPeer.delete(fromPeerId);
     const isDirect = msg.isDirect === true;
+    const envelopeWorkspaceId = typeof msg.workspaceId === "string" && msg.workspaceId.length > 0 ? msg.workspaceId : undefined;
     const channelId = msg.channelId ?? (isDirect ? fromPeerId : undefined);
-    if (!channelId)
+    if (!channelId) {
+      this.opts.log?.warn?.(`[decentchat-peer] route-drop from ${fromPeerId.slice(0, 8)}: missing channelId for isDirect=${isDirect} workspaceId=${envelopeWorkspaceId ?? "none"}`);
       return;
+    }
     const envelopeMessageId = typeof msg.messageId === "string" && msg.messageId.length > 0 ? msg.messageId : gossipOrigId ?? "";
     const senderResolution = await this.resolveInboundSenderId(fromPeerId, trustedSenderId, msg, channelId, envelopeMessageId, content);
     const actualSenderId = senderResolution.senderId;
@@ -21451,7 +21688,7 @@ class DecentChatNodePeer {
     }
     this._gossipSeen.set(created.id, Date.now());
     this.persistMessagesForChannel(channelId);
-    const workspaceId = msg.workspaceId ?? (isDirect ? "direct" : "");
+    const workspaceId = envelopeWorkspaceId ?? (isDirect ? "direct" : "");
     this.recordManifestDomain("channel-message", workspaceId || this.findWorkspaceIdForChannel(channelId), {
       channelId,
       itemCount: this.messageStore.getMessages(channelId).length,
@@ -21477,6 +21714,8 @@ class DecentChatNodePeer {
     }
     const senderName = this.resolveSenderName(workspaceId, actualSenderId, msg.senderName);
     const attachments = Array.isArray(msg.attachments) ? msg.attachments : undefined;
+    const chatType = isDirect ? "direct" : "channel";
+    this.opts.log?.info?.(`[decentchat-peer] inbound-route from ${fromPeerId.slice(0, 8)}: chatType=${chatType} channelId=${channelId.slice(0, 8)} workspaceId=${workspaceId ? workspaceId.slice(0, 8) : "none"}`);
     await this.opts.onIncomingMessage({
       channelId,
       workspaceId,
@@ -21484,7 +21723,7 @@ class DecentChatNodePeer {
       senderId: actualSenderId,
       senderName,
       messageId: created.id,
-      chatType: msg.isDirect ? "direct" : "channel",
+      chatType,
       timestamp: created.timestamp,
       replyToId: msg.replyToId,
       threadId: msg.threadId,
@@ -21499,11 +21738,11 @@ class DecentChatNodePeer {
     const channelId = msg.channelId;
     const requestId = msg.requestId;
     const query = msg.query;
-    const sendReject = (reason) => {
+    const sendReject = async (reason) => {
       this.opts.log?.warn?.(`[decentchat-peer] Negentropy query rejected from ${fromPeerId.slice(0, 8)}: ${reason}`);
       if (!this.transport || !requestId)
         return;
-      this.transport.send(fromPeerId, {
+      const payload = {
         type: "message-sync-negentropy-response",
         requestId,
         ...wsId ? { workspaceId: wsId } : {},
@@ -21513,36 +21752,49 @@ class DecentChatNodePeer {
           need: []
         },
         error: "rejected"
-      });
+      };
+      const accepted2 = this.transport.send(fromPeerId, payload);
+      if (!accepted2) {
+        await this.enqueueOffline(fromPeerId, payload);
+      }
     };
     if (!wsId || !channelId || !requestId || !query) {
-      sendReject("invalid-request");
+      await sendReject("invalid-request");
       return;
     }
     const ws = this.workspaceManager.getWorkspace(wsId);
     if (!ws) {
-      sendReject("workspace-not-found");
+      await sendReject("workspace-not-found");
       return;
     }
     if (!ws.members.some((m) => m.peerId === fromPeerId)) {
-      sendReject("peer-not-member");
+      await sendReject("peer-not-member");
       return;
     }
-    if (!ws.channels.some((ch) => ch.id === channelId)) {
-      sendReject("channel-not-found");
-      return;
+    let effectiveChannelId = channelId;
+    if (!ws.channels.some((ch) => ch.id === effectiveChannelId)) {
+      if (ws.channels.length === 1) {
+        effectiveChannelId = ws.channels[0].id;
+      } else {
+        await sendReject("channel-not-found");
+        return;
+      }
     }
-    const localItems = this.messageStore.getMessages(channelId).map((m) => ({ id: m.id, timestamp: m.timestamp }));
+    const localItems = this.messageStore.getMessages(effectiveChannelId).map((m) => ({ id: m.id, timestamp: m.timestamp }));
     const negentropy = new Negentropy;
     await negentropy.build(localItems);
     const response = await negentropy.processQuery(query);
-    this.transport.send(fromPeerId, {
+    const responsePayload = {
       type: "message-sync-negentropy-response",
       requestId,
       workspaceId: wsId,
-      channelId,
+      channelId: effectiveChannelId,
       response
-    });
+    };
+    const accepted = this.transport.send(fromPeerId, responsePayload);
+    if (!accepted) {
+      await this.enqueueOffline(fromPeerId, responsePayload);
+    }
     this.opts.log?.info?.(`[decentchat-peer] Negentropy query from ${fromPeerId.slice(0, 8)} for channel ${channelId.slice(0, 8)}: ${localItems.length} local messages`);
   }
   async handleFetchRequest(fromPeerId, msg) {
@@ -22342,6 +22594,18 @@ class DecentChatNodePeer {
       }
       this.sendMessageSyncRequest(peerId, workspace.id, channelTimestamps);
     }
+  }
+  handlePeerDisconnect(peerId) {
+    this.opts.log?.info(`[decentchat-peer] peer disconnected: ${peerId}`);
+    this.messageProtocol?.clearSharedSecret(peerId);
+    const lastHandshakeAt = this.connectHandshakeAtByPeer.get(peerId) ?? 0;
+    const disconnectedSoonAfterHandshake = lastHandshakeAt > 0 && Date.now() - lastHandshakeAt < 1e4;
+    if (!this.hasProtocolSession(peerId) && disconnectedSoonAfterHandshake) {
+      this.connectHandshakeAtByPeer.delete(peerId);
+      this.opts.log?.info?.(`[decentchat-peer] clearing handshake cooldown for ${peerId.slice(0, 8)} ` + `after early disconnect before session establishment`);
+    }
+    this.inboundHandshakeAtByPeer.delete(peerId);
+    this.decryptRecoveryAtByPeer.delete(peerId);
   }
   async handlePeerConnect(peerId) {
     this.opts.log?.info(`[decentchat-peer] peer connected: ${peerId}`);

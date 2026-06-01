@@ -1,18 +1,18 @@
 {
   "name": "@decentchat/hermes-bridge",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "type": "module",
   "bin": {
     "decent-hermes-bridge": "dist/bridge.js"
   },
   "files": [
     "dist",
-    "hermes-patch",
+    "hermes-plugin",
     "postinstall.cjs",
     "README.md"
   ],
   "scripts": {
-    "build": "bun build src/bridge.ts --outdir dist --target node --external node-datachannel --external opusscript --external better-sqlite3 --external express",
+    "build": "bun build src/bridge.ts --outdir dist --target node --external node-datachannel --external opusscript --external better-sqlite3 --external express && cp dist/bridge.js hermes-plugin/bridge/bridge.js",
     "dev": "bun run src/bridge.ts",
     "test": "bun test tests/",
     "postinstall": "node postinstall.cjs"
