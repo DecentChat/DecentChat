@@ -419,7 +419,6 @@ export class MobileController {
     }
     this.attachmentObjectUrls.clear();
   }
-  }
 
   async createWorkspace(name: string): Promise<Workspace | null> {
     const myPeerId = get(appState.myPeerId);
