@@ -1,6 +1,6 @@
 /**
  * Identity — Portable cryptographic identity for DecentChat
- * 
+ *
  * Your identity = your key pair. No servers, no sign-up.
  * Export/import via encrypted bundles (passphrase-protected).
  * Multi-device via device groups (linked identities).
@@ -60,8 +60,15 @@ export interface SafetyNumber {
   qrData: string;
 }
 
+/**
+ * PBKDF2-SHA256 iteration count for passphrase-derived identity-export keys.
+ * Set to OWASP 2023 guidance (≥600k) for PBKDF2-HMAC-SHA256. The iteration count is
+ * embedded in every exported bundle, so older bundles (e.g. 100k) still import correctly.
+ */
+const IDENTITY_EXPORT_PBKDF2_ITERATIONS = 600000;
+
 export class IdentityManager {
-  
+
   /**
    * Create a new identity from key pairs
    */
@@ -109,7 +116,7 @@ export class IdentityManager {
 
     // Derive encryption key from passphrase
     const salt = crypto.getRandomValues(new Uint8Array(16));
-    const iterations = 100000;
+    const iterations = IDENTITY_EXPORT_PBKDF2_ITERATIONS;
     const derivedKey = await this.deriveKeyFromPassphrase(passphrase, salt, iterations);
 
     // Encrypt private keys
@@ -215,7 +222,7 @@ export class IdentityManager {
   async generateSafetyNumber(myPublicKey: string, peerPublicKey: string): Promise<SafetyNumber> {
     // Sort keys to ensure same result on both sides
     const [first, second] = [myPublicKey, peerPublicKey].sort();
-    
+
     // Hash both keys together
     const combined = first + second;
     const hash = await crypto.subtle.digest(

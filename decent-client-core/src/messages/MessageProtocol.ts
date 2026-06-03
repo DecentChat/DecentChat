@@ -103,6 +103,14 @@ export class MessageProtocol {
   private localOneTimePreKeys = new Map<number, LocalPreKeyRuntimeRecord>();
   private nextOneTimePreKeyId = 1;
 
+  /**
+   * Recently consumed one-time pre-keys, retained briefly so that a retransmitted
+   * pre-key session-init (e.g. the first message of a DM resent after a crash that
+   * landed between decrypt and message-persist) can be decrypted idempotently
+   * instead of being hard-rejected and dropped. Bounded FIFO; keyed by keyId. */
+  private consumedOneTimePreKeys = new Map<number, LocalPreKeyRuntimeRecord>();
+  private static readonly CONSUMED_PRE_KEY_RETENTION = 32;
+
   /** Persistence backend (optional) */
   private persistence: RatchetPersistence | null = null;
   private preKeyReady: Promise<void> | null = null;
@@ -629,15 +637,33 @@ export class MessageProtocol {
     envelope: PreKeySessionEnvelope,
     peerPublicKey: CryptoKey,
   ): Promise<string | null> {
-    if (this.ratchetStates.has(peerId)) {
-      throw new Error(`Ratchet already established with peer ${peerId.slice(0, 8)}`);
-    }
-
     await this.ensureLocalPreKeyMaterial();
 
     const init = envelope.sessionInit;
     if (!init || init.type !== 'pre-key-session-init') {
       throw new Error('Invalid pre-key session-init payload');
+    }
+
+    // Idempotent re-handling: a session-init for an existing ratchet is almost always a
+    // retransmit of the conversation's first message (e.g. resent after a crash that landed
+    // between decrypt and message-persist). Re-derive the same Bob session from the envelope's
+    // ephemeral key + the (possibly already-consumed) local pre-key, decrypt, verify, and return
+    // the content WITHOUT mutating durable state. Message-id dedup at the caller prevents the
+    // re-decrypted content from being applied twice. We never throw here, since the caller treats
+    // a throw as a fatal decrypt failure and clears the ratchet — which would make the very first
+    // (least-redundant) message of a new DM permanently undecryptable.
+    if (this.ratchetStates.has(peerId)) {
+      const replayKey = this.resolveLocalPreKeyForReplay(init.selectedPreKeyType, init.selectedPreKeyId);
+      if (!replayKey) {
+        console.warn(`[PreKey] Duplicate session-init from ${peerId.slice(0, 8)}; pre-key no longer available, ignoring.`);
+        return null;
+      }
+      try {
+        return await this.deriveAndDecryptPreKeySessionInit(peerId, envelope, replayKey, peerPublicKey);
+      } catch (e) {
+        console.warn(`[PreKey] Duplicate session-init from ${peerId.slice(0, 8)} could not be re-decrypted; ignoring.`, e);
+        return null;
+      }
     }
 
     const localPreKey = this.resolveLocalPreKey(init.selectedPreKeyType, init.selectedPreKeyId);
@@ -669,6 +695,7 @@ export class MessageProtocol {
 
     let localStateChanged = false;
     if (init.selectedPreKeyType === 'one-time') {
+      this.retainConsumedOneTimePreKey(localPreKey);
       this.localOneTimePreKeys.delete(init.selectedPreKeyId);
       localStateChanged = true;
     }
@@ -690,6 +717,65 @@ export class MessageProtocol {
       return this.localSignedPreKey;
     }
     return this.localOneTimePreKeys.get(keyId) ?? null;
+  }
+
+  /**
+   * Resolve the local pre-key for re-deriving a duplicate session-init. Unlike
+   * resolveLocalPreKey, this also falls back to recently consumed one-time pre-keys so a
+   * retransmitted first message can still be decrypted after the key was deleted on first use.
+   */
+  private resolveLocalPreKeyForReplay(type: PreKeyType, keyId: number): LocalPreKeyRuntimeRecord | null {
+    const live = this.resolveLocalPreKey(type, keyId);
+    if (live) return live;
+    if (type === 'one-time') return this.consumedOneTimePreKeys.get(keyId) ?? null;
+    return null;
+  }
+
+  /** Retain a just-consumed one-time pre-key in a bounded FIFO for idempotent replay. */
+  private retainConsumedOneTimePreKey(record: LocalPreKeyRuntimeRecord): void {
+    this.consumedOneTimePreKeys.delete(record.keyId);
+    this.consumedOneTimePreKeys.set(record.keyId, record);
+    while (this.consumedOneTimePreKeys.size > MessageProtocol.CONSUMED_PRE_KEY_RETENTION) {
+      const oldest = this.consumedOneTimePreKeys.keys().next().value;
+      if (oldest === undefined) break;
+      this.consumedOneTimePreKeys.delete(oldest);
+    }
+  }
+
+  /**
+   * Derive Bob's session from a pre-key session-init and decrypt the first message, returning the
+   * verified plaintext WITHOUT mutating durable ratchet/pre-key state. Used for idempotent replay.
+   */
+  private async deriveAndDecryptPreKeySessionInit(
+    peerId: string,
+    envelope: PreKeySessionEnvelope,
+    localPreKey: LocalPreKeyRuntimeRecord,
+    peerPublicKey: CryptoKey,
+  ): Promise<string | null> {
+    const init = envelope.sessionInit;
+    if (!init || init.type !== 'pre-key-session-init') {
+      throw new Error('Invalid pre-key session-init payload');
+    }
+
+    const senderEphemeral = await this.importEcdhPublicKey(init.senderEphemeralPublicKey);
+    const initialSecret = await crypto.subtle.deriveBits(
+      { name: 'ECDH', public: senderEphemeral },
+      localPreKey.privateKey,
+      256,
+    );
+
+    const state = await DoubleRatchet.initBob(initialSecret, {
+      publicKey: localPreKey.publicKey,
+      privateKey: localPreKey.privateKey,
+    });
+
+    const content = await DoubleRatchet.decrypt(state, envelope.ratchet);
+
+    const signingKey = this.signingPublicKeys.get(peerId) ?? peerPublicKey;
+    const isValid = await this.cipher.verify(content, envelope.signature, signingKey);
+    if (!isValid) return null;
+
+    return content;
   }
 
   private async ensureLocalPreKeyMaterial(): Promise<void> {
