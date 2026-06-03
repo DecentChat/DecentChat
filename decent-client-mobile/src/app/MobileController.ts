@@ -1,5 +1,6 @@
 import { get } from 'svelte/store';
 import {
+  AtRestEncryption,
   ChunkedReceiver,
   ChunkedSender,
   ContactURI,
@@ -1277,6 +1278,20 @@ export class MobileController {
     this.cryptoManager.setKeyPair(ecdhKeyPair);
     this.myPublicKey = await this.cryptoManager.exportPublicKey(ecdhKeyPair.publicKey);
     this.mySigningPublicKey = await this.cryptoManager.exportPublicKey(ecdsaKeyPair.publicKey);
+
+    // PROTO-CRYPTO-02: at-rest encryption from master seed (matches web: derive
+    // the legacy master seed and key the same AES-GCM cipher so persisted message
+    // content is stored as enc:v1:… rather than verbatim plaintext). Mobile —
+    // the most-stolen platform — previously never wired this, leaving message
+    // bodies in plaintext in IndexedDB.
+    try {
+      const { keys: legacyKeys } = await seedPhraseManager.deriveAll(seedPhrase);
+      const atRest = new AtRestEncryption();
+      await atRest.init(legacyKeys.masterSeed);
+      this.persistentStore.setAtRestEncryption(atRest);
+    } catch (err) {
+      console.warn('[MobileController] At-rest encryption init failed:', (err as Error).message);
+    }
 
     appState.myPeerId.set(derived.peerId);
 

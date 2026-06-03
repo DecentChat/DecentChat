@@ -411,6 +411,17 @@ export class ChatController {
   private deviceRegistry = new DeviceManager.DeviceRegistry();
   /** Multi-device: message ID dedup to prevent duplicate processing */
   private multiDeviceDedup = new DeviceManager.MessageDedup();
+  /**
+   * PROTO-CRYPTO-03: device-announce messages received before we knew the claimed
+   * identity's signing key. Buffered (NOT trusted) and re-verified once the key
+   * is learned, so an unknown identity can never become a delivery target on a
+   * trust-on-first-use basis. Keyed by identityId.
+   */
+  private pendingDeviceAnnounces = new Map<
+    string,
+    Array<{ peerId: string; sync: any; workspaceId?: string }>
+  >();
+  private static readonly MAX_PENDING_DEVICE_ANNOUNCES_PER_IDENTITY = 8;
   /** Pending auth challenges we sent (peerId → challenge data) */
   private pendingAuthChallenges = new Map<string, { nonce: string; timestamp: number }>();
   /** Auth timeout: fall back to TOFU if peer doesn't respond to challenge */
@@ -3909,41 +3920,7 @@ export class ChatController {
     // Multi-device: Handle device-announce sync messages
     if (msg.sync?.type === 'device-announce' && msg.sync.identityId && msg.sync.device && msg.sync.proof) {
       try {
-        // Verify the device proof before accepting
-        // Look up the signing public key for this identity from workspace members
-        const ws = msg.workspaceId ? this.workspaceManager.getWorkspace(msg.workspaceId) : null;
-        const member = ws?.members.find((m: any) => m.identityId === msg.sync.identityId);
-        if (member?.signingPublicKey) {
-          const signingKey = await this.cryptoManager.importSigningPublicKey(member.signingPublicKey);
-          const result = await DeviceManager.verifyDeviceProof(msg.sync.proof, signingKey);
-          if (result.valid) {
-            this.deviceRegistry.addDevice(msg.sync.identityId, msg.sync.device);
-            // Update workspace member's device list
-            if (member) {
-              if (!member.devices) member.devices = [];
-              const devIdx = member.devices.findIndex((d: any) => d.deviceId === msg.sync.device.deviceId);
-              if (devIdx >= 0) {
-                member.devices[devIdx] = msg.sync.device;
-              } else {
-                member.devices.push(msg.sync.device);
-              }
-              if (ws) this.persistWorkspace(ws.id).catch(() => {});
-            }
-            // Send ack
-            this.transport.send(peerId, {
-              type: 'sync',
-              sync: { type: 'device-ack', identityId: msg.sync.identityId, deviceId: msg.sync.device.deviceId },
-              workspaceId: msg.workspaceId,
-            });
-            chatLog.info(`[MultiDevice] Registered device ${msg.sync.device.deviceLabel} for identity ${msg.sync.identityId.slice(0, 8)}`);
-          } else {
-            console.warn(`[MultiDevice] Rejected device-announce: ${result.reason}`);
-          }
-        } else {
-          // No signing key — can't verify, accept with warning (TOFU for devices)
-          this.deviceRegistry.addDevice(msg.sync.identityId, msg.sync.device);
-          console.warn(`[MultiDevice] Accepted device-announce without verification (no signing key for identity ${msg.sync.identityId.slice(0, 8)})`);
-        }
+        await this.handleDeviceAnnounce(peerId, msg.sync, msg.workspaceId);
       } catch (err) {
         console.error('[MultiDevice] device-announce handling error:', err);
       }
@@ -3960,6 +3937,100 @@ export class ChatController {
 
         // Try to connect to new high-ranked servers
         await this.connectToDiscoveredServers(discovery);
+      }
+    }
+  }
+
+  /**
+   * PROTO-CRYPTO-03: verify and register a device announcement.
+   *
+   * Hardened against identity spoofing (was trust-on-first-use):
+   *  - The announce is only accepted when the claimed identity's signing key is
+   *    known AND the device proof verifies against it. There is no TOFU branch —
+   *    an unknown identity cannot become a delivery target by simply announcing.
+   *  - Acceptance is bound to the transport sender: a device announces *itself*,
+   *    so the announced device.peerId must equal the transport sender peerId.
+   *    This stops an attacker from announcing device={peerId:<attacker>} on behalf
+   *    of some other (not-yet-known) identity to become a fan-out target.
+   *  - When the signing key is not yet known, the announce is *buffered* (not
+   *    trusted) and re-verified by {@link flushPendingDeviceAnnounces} once the
+   *    key is learned via verified workspace-state/member sync.
+   */
+  private async handleDeviceAnnounce(peerId: string, sync: any, workspaceId?: string): Promise<void> {
+    const identityId: string = sync.identityId;
+    const device = sync.device;
+    const proof = sync.proof;
+
+    // Bind acceptance to the transport sender: a device announces itself, so the
+    // announced device.peerId/deviceId must be the peer that sent it. This binds
+    // the claim to the transport identity even before the signing key is known.
+    const announcedPeerId = device?.peerId ?? device?.deviceId;
+    if (announcedPeerId !== peerId) {
+      console.warn(
+        `[MultiDevice] Rejected device-announce: announced device peerId ${String(announcedPeerId).slice(0, 8)} != transport sender ${peerId.slice(0, 8)}`,
+      );
+      return;
+    }
+
+    const ws = workspaceId ? this.workspaceManager.getWorkspace(workspaceId) : null;
+    const member = ws?.members.find((m: any) => m.identityId === identityId);
+
+    if (!member?.signingPublicKey) {
+      // Unknown signing key — cannot verify. Buffer (do NOT trust) and re-check
+      // once the key is learned. Drop on overflow to bound attacker memory cost.
+      const queue = this.pendingDeviceAnnounces.get(identityId) ?? [];
+      if (queue.length >= ChatController.MAX_PENDING_DEVICE_ANNOUNCES_PER_IDENTITY) {
+        queue.shift();
+      }
+      queue.push({ peerId, sync, workspaceId });
+      this.pendingDeviceAnnounces.set(identityId, queue);
+      console.warn(
+        `[MultiDevice] Buffered device-announce (no signing key yet for identity ${identityId.slice(0, 8)}); will verify when key is learned`,
+      );
+      return;
+    }
+
+    const signingKey = await this.cryptoManager.importSigningPublicKey(member.signingPublicKey);
+    const result = await DeviceManager.verifyDeviceProof(proof, signingKey);
+    if (!result.valid) {
+      console.warn(`[MultiDevice] Rejected device-announce: ${result.reason}`);
+      return;
+    }
+
+    this.deviceRegistry.addDevice(identityId, device);
+    // Update workspace member's device list
+    if (!member.devices) member.devices = [];
+    const devIdx = member.devices.findIndex((d: any) => d.deviceId === device.deviceId);
+    if (devIdx >= 0) {
+      member.devices[devIdx] = device;
+    } else {
+      member.devices.push(device);
+    }
+    if (ws) this.persistWorkspace(ws.id).catch(() => {});
+
+    // Send ack
+    this.transport.send(peerId, {
+      type: 'sync',
+      sync: { type: 'device-ack', identityId, deviceId: device.deviceId },
+      workspaceId,
+    });
+    chatLog.info(`[MultiDevice] Registered device ${device.deviceLabel} for identity ${identityId.slice(0, 8)}`);
+  }
+
+  /**
+   * PROTO-CRYPTO-03: re-verify any device-announce messages that were buffered
+   * before the identity's signing key was known. Call after a verified
+   * workspace-state / member sync may have added a member.signingPublicKey.
+   */
+  private async flushPendingDeviceAnnounces(identityId: string): Promise<void> {
+    const queue = this.pendingDeviceAnnounces.get(identityId);
+    if (!queue || queue.length === 0) return;
+    this.pendingDeviceAnnounces.delete(identityId);
+    for (const pending of queue) {
+      try {
+        await this.handleDeviceAnnounce(pending.peerId, pending.sync, pending.workspaceId);
+      } catch (err) {
+        console.error('[MultiDevice] buffered device-announce re-verify error:', err);
       }
     }
   }
@@ -4273,6 +4344,12 @@ export class ChatController {
           // Store signing public key from remote (trust-on-first-use: accept if not set yet)
           if (remoteMember.signingPublicKey && !existing.signingPublicKey) {
             existing.signingPublicKey = remoteMember.signingPublicKey;
+            // PROTO-CRYPTO-03: newly-learned signing key — re-verify any
+            // device-announce that arrived before we could check its proof
+            // (buffered, never trusted on TOFU).
+            if (existing.identityId) {
+              this.flushPendingDeviceAnnounces(existing.identityId).catch(() => {});
+            }
           }
           // SECURITY: Only sync role from remote if the sender is the workspace owner.
           // This prevents a rogue peer from escalating their own privileges via workspace-state sync.
@@ -4304,6 +4381,17 @@ export class ChatController {
         if (remoteMember.identityId && Array.isArray(remoteMember.devices)) {
           for (const device of remoteMember.devices) {
             this.deviceRegistry.addDevice(remoteMember.identityId, device);
+          }
+        }
+      }
+
+      // PROTO-CRYPTO-03: a verified member sync may have just taught us a signing
+      // key for an identity that previously announced a device. Re-verify those
+      // buffered announces now (they were never trusted on TOFU).
+      if (this.pendingDeviceAnnounces.size > 0) {
+        for (const m of localWs.members) {
+          if (m.identityId && m.signingPublicKey && this.pendingDeviceAnnounces.has(m.identityId)) {
+            this.flushPendingDeviceAnnounces(m.identityId).catch(() => {});
           }
         }
       }

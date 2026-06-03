@@ -17,6 +17,7 @@ import {
   planLocalOneTimePreKeyLifecycle,
   normalizePeerPreKeyBundle as normalizePeerPreKeyBundlePolicy,
   hasPeerPreKeyBundleChanged,
+  serializePreKeyBundleForSigning,
 } from '@decentchat/protocol';
 import type {
   KeyPair,
@@ -331,7 +332,7 @@ export class MessageProtocol {
   }
 
   async storePeerPreKeyBundle(peerId: string, bundle: PreKeyBundle): Promise<boolean> {
-    const sanitized = await this.sanitizeAndVerifyPeerPreKeyBundle(peerId, bundle);
+    const sanitized = await this.sanitizeAndVerifyPeerPreKeyBundle(peerId, bundle, 'network');
     if (!sanitized) return false;
 
     this.peerPreKeyBundles.set(peerId, sanitized);
@@ -362,7 +363,12 @@ export class MessageProtocol {
       const loaded = await this.persistence.loadPreKeyBundle(peerId);
       if (!loaded) return null;
 
-      const sanitized = await this.sanitizeAndVerifyPeerPreKeyBundle(peerId, loaded);
+      // Persisted bundles were already whole-bundle-verified at the network trust
+      // boundary when first stored; the persisted one-time set may be a
+      // locally-consumed subset whose bundleSignature no longer matches, so trust
+      // the persisted one-time keys here (the signed pre-key signature is still
+      // re-verified). See the 'persistence' branch in sanitizeAndVerifyPeerPreKeyBundle.
+      const sanitized = await this.sanitizeAndVerifyPeerPreKeyBundle(peerId, loaded, 'persistence');
       if (!sanitized) {
         if (this.persistence?.deletePreKeyBundle) {
           try {
@@ -599,8 +605,17 @@ export class MessageProtocol {
     const senderEphemeralPublicKey = await this.exportEcdhPublicKey(senderEphemeral.publicKey);
 
     if (oneTimeKey) {
+      // PROTO-CRYPTO-07: locally consuming a one-time pre-key reshapes the set we
+      // received, so the sender's whole-bundle signature (computed over the
+      // *received* one-time set) no longer matches. A receiver cannot re-sign
+      // (it has no access to the sender's private key), so strip the now-stale
+      // bundleSignature. The remaining one-time keys were already verified at
+      // receipt and persisted via the trusted 'persistence' reload path; leaving
+      // a stale signature would (correctly, but wrongly here) be treated as
+      // tampering and drop the remaining one-time keys on reload.
+      const { bundleSignature: _staleSig, ...rest } = bundle;
       const consumedBundle: PreKeyBundle = {
-        ...bundle,
+        ...rest,
         oneTimePreKeys: bundle.oneTimePreKeys.slice(1),
       };
       const normalized = this.normalizePeerPreKeyBundle(consumedBundle);
@@ -1013,7 +1028,7 @@ export class MessageProtocol {
         })),
     );
 
-    return {
+    const bundle: PreKeyBundle = {
       version: PRE_KEY_BUNDLE_VERSION,
       peerId: this.myPeerId,
       generatedAt: Date.now(),
@@ -1027,6 +1042,17 @@ export class MessageProtocol {
       },
       oneTimePreKeys,
     };
+
+    // PROTO-CRYPTO-07: sign the WHOLE bundle with the identity ECDSA key. The
+    // per-OTK entries have no signature of their own, so without this an
+    // untrusted relay could swap or inject one-time pre-keys while
+    // signingPublicKey/signedPreKey still verify.
+    bundle.bundleSignature = await this.cipher.sign(
+      serializePreKeyBundleForSigning(bundle),
+      this._signingKeyPair.privateKey,
+    );
+
+    return bundle;
   }
 
   private async persistLocalPreKeyState(): Promise<void> {
@@ -1090,7 +1116,19 @@ export class MessageProtocol {
     return hasPeerPreKeyBundleChanged(before, after);
   }
 
-  private async sanitizeAndVerifyPeerPreKeyBundle(peerId: string, bundle: PreKeyBundle): Promise<PreKeyBundle | null> {
+  /**
+   * @param source 'network' for a bundle freshly received over the wire (the
+   *   trust boundary — the whole-bundle signature is required and the one-time
+   *   pre-keys are dropped if it is missing or fails verification), 'persistence'
+   *   for our own previously-verified-then-locally-consumed bundle reloaded from
+   *   storage (the one-time set is a trusted subset whose whole-bundle signature
+   *   has been deliberately stripped, so only the signed pre-key is re-verified).
+   */
+  private async sanitizeAndVerifyPeerPreKeyBundle(
+    peerId: string,
+    bundle: PreKeyBundle,
+    source: 'network' | 'persistence' = 'network',
+  ): Promise<PreKeyBundle | null> {
     const normalized = this.normalizePeerPreKeyBundle(bundle);
     if (!normalized) return null;
     if (normalized.peerId !== peerId) return null;
@@ -1104,14 +1142,48 @@ export class MessageProtocol {
       );
       if (!isValid) return null;
 
+      // PROTO-CRYPTO-07: the signedPreKey signature only covers the signed
+      // pre-key public key, so a relay can still swap or inject one-time pre-keys
+      // while it verifies. At the network trust boundary the one-time pre-keys
+      // are only trustworthy when the whole-bundle signature (computed by the
+      // sender over the *received* one-time set) verifies. We verify against the
+      // as-received bundle — normalize only sorts/dedups/drops entries, never
+      // adds them, so the surviving normalized one-time keys remain a
+      // sender-signed subset. If the signature is missing (legacy bundle) or
+      // invalid (tampered), drop the one-time pre-keys rather than trusting
+      // attacker-influenced ephemeral material — the signed pre-key path still
+      // works.
+      //
+      // On the 'persistence' path the bundle is our own, already whole-bundle-
+      // verified at receipt and then locally consumed (which strips the now-stale
+      // signature), so the persisted one-time set is trusted as-is.
+      let oneTimePreKeys = normalized.oneTimePreKeys;
+      if (source === 'network') {
+        const bundleSignatureValid = bundle.bundleSignature
+          ? await this.cipher.verify(
+              serializePreKeyBundleForSigning(bundle),
+              bundle.bundleSignature,
+              signingKey,
+            )
+          : false;
+        if (!bundleSignatureValid) {
+          if (bundle.bundleSignature) {
+            console.warn(
+              `[PreKey] Rejected one-time pre-keys for ${peerId.slice(0, 8)}: bundle signature failed verification (tamper?)`,
+            );
+          }
+          oneTimePreKeys = [];
+        }
+      }
+
       // Validate public keys are importable ECDH keys.
       // Parallelize the imports — each is ~50-200ms on Firefox P-256,
       // so sequential validation of 20 keys would take 1-4 seconds.
       await Promise.all([
         this.importEcdhPublicKey(normalized.signedPreKey.publicKey),
-        ...normalized.oneTimePreKeys.map((entry) => this.importEcdhPublicKey(entry.publicKey)),
+        ...oneTimePreKeys.map((entry) => this.importEcdhPublicKey(entry.publicKey)),
       ]);
-      return normalized;
+      return { ...normalized, oneTimePreKeys };
     } catch {
       return null;
     }

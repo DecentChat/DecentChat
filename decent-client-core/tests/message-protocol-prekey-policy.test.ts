@@ -1,5 +1,5 @@
 import { describe, expect, mock, test } from 'bun:test';
-import { CryptoManager } from '@decentchat/protocol';
+import { CryptoManager, MessageCipher, serializePreKeyBundleForSigning } from '@decentchat/protocol';
 import type { PersistedLocalPreKeyState, PreKeyBundle, SerializedRatchetState } from '@decentchat/protocol';
 import { MessageProtocol } from '../src/messages/MessageProtocol';
 
@@ -132,6 +132,16 @@ describe('MessageProtocol pre-key lifecycle policy', () => {
         { ...fresh },
       ],
     };
+    // PROTO-CRYPTO-07: this models *Bob* (the sender) emitting a bundle with this
+    // reshaped one-time set, so Bob signs the whole bundle with *Bob's* signing
+    // key. This is legitimate sender-side signing — distinct from receiver-side
+    // re-signing (which is impossible: a receiver has no access to Bob's private
+    // key). Without it the whole-bundle binding (correctly) treats the mismatched
+    // one-time keys as relay tampering and drops them.
+    mixedBundle.bundleSignature = await new MessageCipher().sign(
+      serializePreKeyBundleForSigning(mixedBundle),
+      bobSigning.privateKey,
+    );
 
     const stored = await alice.storePeerPreKeyBundle('bob-peer', mixedBundle);
     expect(stored).toBe(true);
