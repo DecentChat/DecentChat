@@ -3,7 +3,9 @@ import { p256 } from '@noble/curves/nist.js';
 /**
  * HDKeyDerivation — Hierarchical Deterministic key derivation for DecentChat
  *
- * One 12-word BIP39 seed → unlimited deterministic key pairs, organized by purpose.
+ * One 12-word DecentChat mnemonic seed → unlimited deterministic key pairs,
+ * organized by purpose. (The mnemonic reuses the BIP39 wordlist but uses a
+ * DecentChat-specific checksum — it is NOT BIP39-interoperable. See SeedPhrase.)
  *
  * Derivation tree (BIP32-style paths using HMAC-SHA512 + HKDF):
  *
@@ -36,7 +38,7 @@ export interface HDDerivedKeys {
 export class HDKeyDerivation {
 
   /**
-   * Derive the master key from a BIP39 seed (raw entropy bytes or mnemonic-derived seed).
+   * Derive the master key from a seed (raw entropy bytes or mnemonic-derived seed).
    * Uses PBKDF2 with a domain-separated salt to produce a 64-byte master key.
    */
   async deriveMasterKey(seed: Uint8Array): Promise<ArrayBuffer> {
@@ -277,5 +279,5 @@ export class HDKeyDerivation {
 
   // === DER encoding helpers ===
 
-  
+
 }

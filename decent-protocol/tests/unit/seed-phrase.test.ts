@@ -1,5 +1,11 @@
 /**
- * SeedPhrase tests — BIP39-style mnemonic for deterministic identity recovery
+ * SeedPhrase tests — DecentChat mnemonic for deterministic identity recovery
+ *
+ * IMPORTANT: this is NOT BIP39. It reuses the BIP39 English wordlist for
+ * human-friendly words, but the checksum is DecentChat-specific (FNV-1a).
+ * The "DecentChat mnemonic, NOT BIP39 (interop truth)" suite below pins this
+ * decision: genuine BIP39 phrases are rejected, and a canonical DecentChat
+ * mnemonic vector is pinned for regression.
  */
 
 import { describe, test, expect, beforeEach } from 'bun:test';
@@ -20,7 +26,7 @@ describe('SeedPhraseManager - Generation', () => {
     expect(words).toHaveLength(12);
   });
 
-  test('all words are from BIP39 wordlist', () => {
+  test('all words are from the (BIP39) wordlist', () => {
     const result = spm.generate();
     const words = result.mnemonic.split(' ');
     for (const word of words) {
@@ -80,6 +86,49 @@ describe('SeedPhraseManager - Validation', () => {
   test('case insensitive', () => {
     const { mnemonic } = spm.generate();
     expect(spm.validate(mnemonic.toUpperCase()).valid).toBe(true);
+  });
+});
+
+describe('SeedPhraseManager - DecentChat mnemonic, NOT BIP39 (interop truth)', () => {
+  // PRODUCT DECISION (Cluster A, PROTO-CRYPTO-04 / ONB-SEED-BIP39-INCOMPAT):
+  // The mnemonic reuses the BIP39 English wordlist but uses a DecentChat-specific
+  // FNV-1a checksum, NOT the BIP39 SHA-256 checksum. We deliberately do NOT claim
+  // BIP39 interoperability. These tests pin that decision so it cannot silently
+  // drift: genuine BIP39 phrases must be rejected, and a canonical DecentChat
+  // mnemonic vector must keep validating. Flipping to real BIP39 is a breaking
+  // change (it alters the checksum word, hence the entropy roundtrip, hence every
+  // derived peerId/identityId) and must be a conscious, versioned decision.
+  let spm: SeedPhraseManager;
+
+  beforeEach(() => {
+    spm = new SeedPhraseManager();
+  });
+
+  test('REJECTS the canonical BIP39 all-zero vector (abandon … about)', () => {
+    // Real BIP39: 128 bits of zero entropy → "abandon" x11 + "about".
+    // DecentChat's FNV-1a checksum maps all-zero entropy to "accuse", so the
+    // BIP39 phrase fails our checksum. This is the proof we are not BIP39.
+    const bip39AllZero =
+      'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+    const result = spm.validate(bip39AllZero);
+    expect(result.valid).toBe(false);
+    expect(result.error).toBe('Invalid checksum');
+  });
+
+  test('ACCEPTS the DecentChat mnemonic for all-zero entropy (… abandon accuse)', () => {
+    // Pinned canonical DecentChat-mnemonic vector for all-zero entropy.
+    // If the checksum scheme ever changes, this assertion fails loudly.
+    const decentAllZero =
+      'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon accuse';
+    expect(spm.validate(decentAllZero).valid).toBe(true);
+  });
+
+  test('a genuine BIP39 phrase from a hardware wallet is not restorable here', async () => {
+    // deriveKeys() routes through validate(); a BIP39 phrase must throw rather
+    // than silently deriving keys that no BIP39 tool could reproduce.
+    const bip39AllZero =
+      'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+    await expect(spm.deriveKeys(bip39AllZero)).rejects.toThrow(/Invalid seed phrase/);
   });
 });
 

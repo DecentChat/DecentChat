@@ -100,6 +100,102 @@ describe('Device Key Derivation', () => {
     });
   });
 
+  // === Cross-path derivation invariant (PROTO-CRYPTO-06 / PROTO-CRYPTO-01) ===
+  //
+  // DecentChat has TWO seed->identity derivation systems that historically grew
+  // up in separate, isolated test suites (seed-phrase.test.ts and this file),
+  // which is exactly how a cross-client divergence can ship green:
+  //
+  //   * LEGACY path  - deriveKeys()/derivePeerId()/deriveAll():
+  //       mnemonic -> PBKDF2(mnemonic) -> HKDF("mesh-ecdh-key-v1") -> ECDH key.
+  //       Used by decent-hermes (DecentChatNodePeer.deriveAll).
+  //   * HD path      - deriveDeviceKeys()/deriveDevicePeerId()/deriveIdentityId():
+  //       mnemonic -> entropy -> PBKDF2(entropy) -> HMAC-SHA512 tree -> ECDH key.
+  //       Used by decent-client-web and decent-client-mobile.
+  //
+  // This block PINS canonical peerId/identityId for a fixed seed across BOTH
+  // systems so neither can silently change, and it makes the current
+  // legacy<->HD divergence explicit and intentional rather than green-washed.
+  //
+  // CANONICAL DECISION (Cluster A): the HD path (deriveDeviceKeys) is canonical,
+  // because both user-facing clients (web + mobile) use it. Reconciling the
+  // Hermes legacy path onto the HD path is tracked in Cluster B; until then,
+  // the divergence below is asserted as a KNOWN, pinned defect so any change to
+  // either path trips this test.
+  describe('cross-path derivation invariant (fixed seed)', () => {
+    // Fixed seed - also a DEP-003 peerId vector in seed-phrase.test.ts.
+    const SEED =
+      'attitude modify quote style debate search blouse crumble explain silly memory wheat';
+
+    // Canonical HD-path values (web/mobile) for SEED at device index 0.
+    const CANON_HD_PEER_ID = '0dbe80f3265fe5e440';
+    const CANON_HD_IDENTITY_ID = '794d2f892d7c753a';
+
+    // Canonical LEGACY-path values (Hermes) for SEED - pinned to expose the
+    // divergence. These match DEP-003 derivePeerId vector + deriveKeys ECDH id.
+    const CANON_LEGACY_PEER_ID = '698c9749f0552f151f';
+    const CANON_LEGACY_IDENTITY_ID = '6298584b2dab1794';
+
+    test('HD path self-consistency: deriveDevicePeerId(seed,0) === deriveDeviceKeys(seed,0).peerId', async () => {
+      const a = await spm.deriveDevicePeerId(SEED, 0);
+      const b = (await spm.deriveDeviceKeys(SEED, 0)).peerId;
+      expect(a).toBe(b);
+    });
+
+    test('HD path: deriveIdentityId(seed) === deriveDeviceKeys(seed,0).identityId', async () => {
+      const a = await spm.deriveIdentityId(SEED);
+      const b = (await spm.deriveDeviceKeys(SEED, 0)).identityId;
+      expect(a).toBe(b);
+    });
+
+    test('canonical HD peerId/identityId are pinned for the fixed seed', async () => {
+      const { peerId, identityId } = await spm.deriveDeviceKeys(SEED, 0);
+      expect(peerId).toBe(CANON_HD_PEER_ID);
+      expect(identityId).toBe(CANON_HD_IDENTITY_ID);
+    });
+
+    test('LEGACY path self-consistency: derivePeerId(seed) === deriveAll(seed).peerId', async () => {
+      const a = await spm.derivePeerId(SEED);
+      const b = (await spm.deriveAll(SEED)).peerId;
+      expect(a).toBe(b);
+    });
+
+    test('canonical LEGACY peerId/identityId are pinned for the fixed seed', async () => {
+      const peerId = await spm.derivePeerId(SEED);
+      expect(peerId).toBe(CANON_LEGACY_PEER_ID);
+
+      // identityId from the legacy deriveKeys() ECDH key (Hermes/legacy clients).
+      const { keys } = await spm.deriveAll(SEED);
+      const spki = await crypto.subtle.exportKey('spki', keys.ecdhKeyPair.publicKey);
+      const base64 = btoa(String.fromCharCode(...new Uint8Array(spki)));
+      const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(base64));
+      const legacyIdentityId = Array.from(new Uint8Array(hash).slice(0, 8))
+        .map(b => b.toString(16).padStart(2, '0'))
+        .join('');
+      expect(legacyIdentityId).toBe(CANON_LEGACY_IDENTITY_ID);
+    });
+
+    // KNOWN DIVERGENCE (PROTO-CRYPTO-01): the legacy (Hermes) and HD (web/mobile)
+    // paths produce DIFFERENT peerId/identityId for the same seed. A web/mobile
+    // user and a Hermes agent restoring the SAME seed are NOT the same peer.
+    // This is asserted explicitly so it cannot quietly "become true" or quietly
+    // get worse; Cluster B must reconcile Hermes onto the canonical HD path and
+    // update these expectations in the SAME change.
+    test('KNOWN: legacy (Hermes) peerId DIVERGES from canonical HD peerId', async () => {
+      const legacy = await spm.derivePeerId(SEED);
+      const hd = await spm.deriveDevicePeerId(SEED, 0);
+      expect(legacy).not.toBe(hd);
+      expect(legacy).toBe(CANON_LEGACY_PEER_ID);
+      expect(hd).toBe(CANON_HD_PEER_ID);
+    });
+
+    test('KNOWN: legacy (Hermes) identityId DIVERGES from canonical HD identityId', async () => {
+      const hd = await spm.deriveIdentityId(SEED);
+      expect(hd).toBe(CANON_HD_IDENTITY_ID);
+      expect(CANON_LEGACY_IDENTITY_ID).not.toBe(hd);
+    });
+  });
+
   describe('deriveDeviceKeys', () => {
     test('returns full key material for a device', async () => {
       const mnemonic = getMnemonic();

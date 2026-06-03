@@ -10,7 +10,7 @@
 import { test, expect, Page } from '@playwright/test';
 import { clearStorage, waitForApp, createWorkspace } from './helpers';
 
-// A real BIP39 12-word phrase (from protocol test vectors)
+// A valid DecentChat 12-word mnemonic (from protocol test vectors; not real BIP39)
 const VALID_MNEMONIC =
   'snack soul crime uncover invest leisure dad crazy latin media hip broom';
 const INVALID_MNEMONIC_SHORT = 'one two three four';
@@ -358,11 +358,11 @@ test.describe('Settings — Transfer / Seed QR', () => {
     // Count overlays before close (should be 2: settings + qr)
     const beforeClose = await page.locator('.modal-overlay').count();
     expect(beforeClose).toBeGreaterThanOrEqual(2);
-    
+
     // Close the QR modal
     await page.locator('.qr-modal #qr-close').click();
     await page.waitForTimeout(300);
-    
+
     // After closing QR, should have 1 less overlay (settings remains)
     const afterClose = await page.locator('.modal-overlay').count();
     expect(afterClose).toBe(beforeClose - 1);

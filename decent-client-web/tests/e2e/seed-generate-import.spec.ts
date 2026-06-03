@@ -120,11 +120,11 @@ test.describe('Seed generate & import round-trip', () => {
     expect(restoredPeerId).toBe(originalPeerId);
   });
 
-  test('generated seed phrase is valid BIP39 (12 words)', async ({ page }) => {
+  test('generated seed phrase is a valid 12-word DecentChat mnemonic', async ({ page }) => {
     await clearStorage(page);
     await page.goto('/');
     await waitForApp(page);
-    await createWorkspace(page, 'BIP39 Check', 'Bob');
+    await createWorkspace(page, 'Mnemonic Check', 'Bob');
 
     await openSettings(page);
     const seedPhrase = await extractSeedPhrase(page);
@@ -132,7 +132,7 @@ test.describe('Seed generate & import round-trip', () => {
     const words = seedPhrase.split(/\s+/).filter(w => w.length > 0);
     expect(words.length).toBe(12);
 
-    // Each word should be lowercase alpha only (BIP39 wordlist)
+    // Each word should be lowercase alpha only (BIP39 wordlist is reused)
     for (const word of words) {
       expect(word).toMatch(/^[a-z]+$/);
     }
