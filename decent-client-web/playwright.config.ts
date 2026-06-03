@@ -97,7 +97,17 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium',
-      use: { browserName: 'chromium' },
+      use: {
+        browserName: 'chromium',
+        // Headless Chromium obfuscates local ICE host candidates behind mDNS
+        // `*.local` hostnames, which don't resolve in the test environment — so a
+        // real WebRTC handshake between two browser contexts never completes
+        // (multi-user-helpers tests hang at "Online — 1"). Exposing local IPs lets
+        // the loopback host candidates connect.
+        launchOptions: {
+          args: ['--disable-features=WebRtcHideLocalIpsWithMdns'],
+        },
+      },
     },
     ...(RUN_FIREFOX
       ? [

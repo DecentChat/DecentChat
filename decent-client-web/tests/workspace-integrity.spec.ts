@@ -50,6 +50,14 @@ async function createUser(browser: Browser): Promise<{ context: BrowserContext; 
 async function createWorkspace(page: Page, name: string, alias: string): Promise<string> {
   const createBtn = page.locator('#create-ws-btn:visible, #ws-rail-add:visible').first();
   await createBtn.click();
+  // First-run #create-ws-btn opens the modal directly; the workspace-rail "+"
+  // (#ws-rail-add, shown once a workspace exists) opens a Create/Join MENU first —
+  // pick "Create workspace" to reach the modal. (Without this, 2nd+ createWorkspace
+  // calls hung at waitForSelector('.modal').)
+  const createMenuItem = page.getByRole('menuitem', { name: /Create workspace/i });
+  if (await createMenuItem.isVisible({ timeout: 1000 }).catch(() => false)) {
+    await createMenuItem.click();
+  }
   await page.waitForSelector('.modal', { timeout: 10000 });
 
   await page.locator('.modal input[name="name"]').fill(name);

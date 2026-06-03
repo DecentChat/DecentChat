@@ -99,7 +99,12 @@ async function createWorkspaceFirst(page: Page, name: string, alias: string): Pr
 }
 
 async function createWorkspaceAdditional(page: Page, name: string, alias: string): Promise<void> {
+  // The workspace-rail "+" (#ws-rail-add) opens a Create/Join MENU, not the modal
+  // directly. Pick "Create workspace" to open the create-workspace modal. (The old
+  // helper skipped this step, so the modal never opened and the .btn-primary click
+  // hung until the 240s test timeout.)
   await page.click('#ws-rail-add');
+  await page.getByRole('menuitem', { name: /Create workspace/i }).click();
   await page.waitForSelector('.modal');
   await page.locator('.modal input[name="name"]').fill(name);
   await page.locator('.modal input[name="alias"]').fill(alias);
