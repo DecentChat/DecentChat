@@ -5,6 +5,7 @@
   import jsQR from 'jsqr';
   import { RecoveryURI, SeedPhraseManager } from 'decent-protocol';
   import ScreenHeader from '../../components/ScreenHeader.svelte';
+  import { finalizeRecovery as finalizeRecoveryCore } from './recoveryFinalize';
 
   type RecoveryPayload = {
     seedPhrase: string;
@@ -109,30 +110,23 @@
     sourcePeerId?: string;
     signalingServers?: string[];
   }): Promise<void> {
-    const normalizedAlias = alias.trim();
-
-    writeLocalStorage('decentchat-is-recovered', 'true');
-    writeLocalStorage('decentchat-seed-backed-up', 'true');
-
-    if (payload.sourcePeerId) {
-      writeLocalStorage('decentchat-recovery-source-peer', payload.sourcePeerId);
-    } else {
-      removeLocalStorage('decentchat-recovery-source-peer');
-    }
-
-    if (payload.signalingServers && payload.signalingServers.length > 0) {
-      writeLocalStorage('decentchat-recovery-signaling', JSON.stringify(payload.signalingServers));
-    } else {
-      removeLocalStorage('decentchat-recovery-signaling');
-    }
-
-    await onContinue?.({
-      seedPhrase: payload.seedPhrase,
-      alias: normalizedAlias,
-      isRecovered: true,
-      sourcePeerId: payload.sourcePeerId,
-      signalingServers: payload.signalingServers,
-    });
+    // Delegate to the shared helper so the QR/recovery-URI path and the manual
+    // path go through the SAME validation + flag-rollback logic. The QR path
+    // previously skipped validate() and wrote is-recovered/seed-backed-up flags
+    // BEFORE validating, leaving stale flags on failure (REC-QR-NO-VALIDATE).
+    await finalizeRecoveryCore(
+      {
+        seedPhrase: payload.seedPhrase,
+        alias,
+        sourcePeerId: payload.sourcePeerId,
+        signalingServers: payload.signalingServers,
+      },
+      {
+        validator: seedPhraseManager,
+        storage: { set: writeLocalStorage, remove: removeLocalStorage },
+        onContinue,
+      },
+    );
   }
 
   async function handleManualContinue(): Promise<void> {

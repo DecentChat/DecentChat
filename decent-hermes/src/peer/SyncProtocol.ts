@@ -110,6 +110,10 @@ export class SyncProtocol {
     timer: ReturnType<typeof setTimeout>;
     messages: SyncedHistoryMessage[];
   }>();
+  // Host-side authoritative invite-usage counter, keyed by `${workspaceId}:${inviteId}`.
+  // Mirrors the protocol-package SyncProtocol so a Hermes-hosted workspace enforces
+  // limited-use invites authoritatively (INV-MAXUSES).
+  private inviteUsageCounts = new Map<string, number>();
 
   constructor(
     workspaceManager: WorkspaceManager,
@@ -190,12 +194,19 @@ export class SyncProtocol {
     }
   }
 
-  requestJoin(targetPeerId: string, inviteCode: string, myMember: WorkspaceMember, inviteId?: string): void {
+  requestJoin(
+    targetPeerId: string,
+    inviteCode: string,
+    myMember: WorkspaceMember,
+    inviteId?: string,
+    options: { maxUses?: number } = {},
+  ): void {
     const msg: SyncMessage = {
       type: 'join-request',
       inviteCode,
       member: myMember,
       inviteId,
+      maxUses: options.maxUses,
       pexServers: this.serverDiscovery?.getHandshakeServers(),
     };
     this.sendFn(targetPeerId, { type: 'workspace-sync', sync: msg });
@@ -570,6 +581,21 @@ export class SyncProtocol {
       return;
     }
 
+    // Authoritative max-uses enforcement (INV-MAXUSES). Re-joining members do not
+    // consume a use (they fall through to addMember's "Member already exists").
+    const alreadyMember = workspace.members.some((m) => m.peerId === msg.member.peerId);
+    const usageKey = msg.inviteId ? `${workspace.id}:${msg.inviteId}` : '';
+    if (!alreadyMember && usageKey && msg.maxUses && msg.maxUses > 0) {
+      const currentUses = this.inviteUsageCounts.get(usageKey) ?? 0;
+      if (currentUses >= msg.maxUses) {
+        this.sendFn(fromPeerId, {
+          type: 'workspace-sync',
+          sync: { type: 'join-rejected', reason: 'This invite has reached its maximum uses' } as SyncMessage,
+        });
+        return;
+      }
+    }
+
     const result = this.workspaceManager.addMember(workspace.id, msg.member);
 
     if (!result.success) {
@@ -578,6 +604,11 @@ export class SyncProtocol {
         sync: { type: 'join-rejected', reason: result.error || 'Failed to join' } as SyncMessage,
       });
       return;
+    }
+
+    // Count this successful (genuinely new) join against the invite's budget.
+    if (usageKey && msg.maxUses && msg.maxUses > 0) {
+      this.inviteUsageCounts.set(usageKey, (this.inviteUsageCounts.get(usageKey) ?? 0) + 1);
     }
 
     const exportedWorkspace = this.workspaceManager.exportWorkspace(workspace.id)!;

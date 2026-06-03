@@ -192,6 +192,73 @@ describe('SyncProtocol - Join Flow', () => {
     expect(aliceWs.members.some((m) => m.peerId === 'bob')).toBe(false);
   });
 
+  test('host-side maxUses: a second join beyond maxUses=1 is rejected authoritatively', async () => {
+    const carol = createPeer('carol');
+    const ws = alice.wm.createWorkspace('Team', 'alice', 'Alice', 'alice-key');
+
+    // First joiner (Bob) consumes the single use of the invite.
+    bob.sync.requestJoin('alice', ws.inviteCode, {
+      peerId: 'bob', alias: 'Bob', publicKey: 'bob-key',
+      joinedAt: Date.now(), role: 'member',
+    }, 'inv-single-use', { maxUses: 1 });
+
+    await deliver(bob, alice);
+    await deliver(alice, bob);
+
+    expect(bob.events.some((event) => event.type === 'workspace-joined')).toBe(true);
+    expect(alice.wm.getWorkspace(ws.id)!.members.some((m) => m.peerId === 'bob')).toBe(true);
+
+    // Second joiner (Carol) presents the SAME inviteId — the host (Alice) must
+    // reject it even though Carol's localStorage knows nothing about prior uses.
+    carol.sync.requestJoin('alice', ws.inviteCode, {
+      peerId: 'carol', alias: 'Carol', publicKey: 'carol-key',
+      joinedAt: Date.now(), role: 'member',
+    }, 'inv-single-use', { maxUses: 1 });
+
+    await deliver(carol, alice);
+    await deliver(alice, carol);
+
+    expect(carol.events).toHaveLength(1);
+    expect(carol.events[0].type).toBe('join-rejected');
+    expect((carol.events[0] as any).reason).toContain('maximum uses');
+
+    // Authoritative: Carol must NOT have been added to Alice's workspace.
+    const aliceWs = alice.wm.getWorkspace(ws.id)!;
+    expect(aliceWs.members.some((m) => m.peerId === 'carol')).toBe(false);
+    expect(aliceWs.members).toHaveLength(2); // alice + bob only
+  });
+
+  test('host-side maxUses: an already-joined member re-joining does not consume a use', async () => {
+    const carol = createPeer('carol');
+    const ws = alice.wm.createWorkspace('Team', 'alice', 'Alice', 'alice-key');
+
+    const join = (peer: ReturnType<typeof createPeer>, key: string) => {
+      peer.sync.requestJoin('alice', ws.inviteCode, {
+        peerId: peer.peerId, alias: peer.peerId, publicKey: key,
+        joinedAt: Date.now(), role: 'member',
+      }, 'inv-two-use', { maxUses: 2 });
+    };
+
+    // Bob joins (use 1).
+    join(bob, 'bob-key');
+    await deliver(bob, alice);
+    await deliver(alice, bob);
+
+    // Bob re-sends the same join request — must NOT burn the remaining use.
+    join(bob, 'bob-key');
+    await deliver(bob, alice);
+    await deliver(alice, bob);
+
+    // Carol should still be able to claim the second use.
+    join(carol, 'carol-key');
+    await deliver(carol, alice);
+    await deliver(alice, carol);
+
+    expect(carol.events.some((event) => event.type === 'workspace-joined')).toBe(true);
+    const aliceWs = alice.wm.getWorkspace(ws.id)!;
+    expect(aliceWs.members.some((m) => m.peerId === 'carol')).toBe(true);
+  });
+
   test('join syncs message history', async () => {
     const ws = alice.wm.createWorkspace('Team', 'alice', 'Alice', 'alice-key');
     const channelId = ws.channels[0].id;

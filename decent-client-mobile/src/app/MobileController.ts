@@ -72,6 +72,8 @@ interface JoinRequestPayload {
   type: 'join-request';
   inviteCode: string;
   member: WorkspaceMember;
+  inviteId?: string;
+  maxUses?: number;
 }
 
 interface JoinAcceptedPayload {
@@ -277,7 +279,11 @@ export class MobileController {
   private readonly connectedPeers = new Set<string>();
   private readonly readyPeers = new Set<string>();
   private readonly handshakeSent = new Set<string>();
-  private readonly pendingJoinRequests = new Map<string, { inviteCode: string; workspaceId: string }>();
+  private readonly pendingJoinRequests = new Map<string, { inviteCode: string; workspaceId: string; inviteId?: string; maxUses?: number }>();
+  // Host-side authoritative invite-usage counter, keyed by `${workspaceId}:${inviteId}`.
+  // Counts successful joins so limited-use invites are enforced by the inviter
+  // rather than only by the trivially-bypassable joiner-local localStorage counter.
+  private readonly inviteUsageCounts = new Map<string, number>();
   private readonly contactsByPeerId = new Map<string, Contact>();
   private readonly directConversationsById = new Map<string, DirectConversation>();
   private readonly pendingNegentropyQueries = new Map<
@@ -515,13 +521,17 @@ export class MobileController {
     }
 
     if (parsed.inviteCode && parsed.inviteData?.peerId) {
+      const inviteId = parsed.inviteData.inviteId;
+      const maxUses = parsed.inviteData.maxUses;
       this.pendingJoinRequests.set(parsed.inviteData.peerId, {
         inviteCode: parsed.inviteCode,
         workspaceId: workspace.id,
+        inviteId,
+        maxUses,
       });
 
       if (this.readyPeers.has(parsed.inviteData.peerId)) {
-        this.sendJoinRequest(parsed.inviteData.peerId, parsed.inviteCode);
+        this.sendJoinRequest(parsed.inviteData.peerId, parsed.inviteCode, { inviteId, maxUses });
         this.pendingJoinRequests.delete(parsed.inviteData.peerId);
       }
     }
@@ -1932,7 +1942,10 @@ export class MobileController {
 
       const pendingJoin = this.pendingJoinRequests.get(peerId);
       if (pendingJoin) {
-        this.sendJoinRequest(peerId, pendingJoin.inviteCode);
+        this.sendJoinRequest(peerId, pendingJoin.inviteCode, {
+          inviteId: pendingJoin.inviteId,
+          maxUses: pendingJoin.maxUses,
+        });
         this.pendingJoinRequests.delete(peerId);
       }
 
@@ -2058,6 +2071,19 @@ export class MobileController {
     }
 
     const existing = workspace.members.find((item) => item.peerId === peerId);
+
+    // Authoritative max-uses enforcement (INV-MAXUSES). The joiner-local
+    // localStorage counter is only a soft hint; the inviter (host) is the
+    // source of truth. Re-joining members do not consume an additional use.
+    const usageKey = payload.inviteId ? `${workspace.id}:${payload.inviteId}` : '';
+    if (!existing && usageKey && payload.maxUses && payload.maxUses > 0) {
+      const currentUses = this.inviteUsageCounts.get(usageKey) ?? 0;
+      if (currentUses >= payload.maxUses) {
+        reject('This invite has reached its maximum uses');
+        return;
+      }
+    }
+
     if (!existing) {
       const addResult = this.workspaceManager.addMember(workspace.id, {
         peerId,
@@ -2074,6 +2100,10 @@ export class MobileController {
       if (!addResult.success) {
         reject(addResult.error || 'Join rejected');
         return;
+      }
+      // Count this successful join against the invite's max-uses budget.
+      if (usageKey && payload.maxUses && payload.maxUses > 0) {
+        this.inviteUsageCounts.set(usageKey, (this.inviteUsageCounts.get(usageKey) ?? 0) + 1);
       }
     } else {
       existing.alias = alias;
@@ -2594,7 +2624,11 @@ export class MobileController {
     }
   }
 
-  private sendJoinRequest(peerId: string, inviteCode: string): void {
+  private sendJoinRequest(
+    peerId: string,
+    inviteCode: string,
+    options: { inviteId?: string; maxUses?: number } = {},
+  ): void {
     const myPeerId = get(appState.myPeerId);
     const myAlias = this.getMyAlias();
     if (!myPeerId) return;
@@ -2604,6 +2638,8 @@ export class MobileController {
       sync: {
         type: 'join-request',
         inviteCode,
+        inviteId: options.inviteId,
+        maxUses: options.maxUses,
         member: {
           peerId: myPeerId,
           alias: myAlias,

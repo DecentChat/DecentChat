@@ -75,6 +75,10 @@ export class SyncProtocol {
   private directoryProtocol: DirectoryProtocol;
   private historyPageProtocol: HistoryPageProtocol;
   private historyBootstrapPendingUntil = new Map<string, number>();
+  // Host-side authoritative invite-usage counter, keyed by `${workspaceId}:${inviteId}`.
+  // Counts successful joins so single-/limited-use invites can be enforced by the
+  // inviter rather than relying on the trivially-bypassable joiner-local counter.
+  private inviteUsageCounts = new Map<string, number>();
 
   constructor(
     workspaceManager: WorkspaceManager,
@@ -185,6 +189,7 @@ export class SyncProtocol {
       peerCapabilities?: PeerCapabilities;
       historySyncMode?: 'legacy' | 'paged';
       historyCapabilities?: HistorySyncCapabilities;
+      maxUses?: number;
     } = {},
   ): void {
     const msg: SyncMessage = {
@@ -192,6 +197,7 @@ export class SyncProtocol {
       inviteCode,
       member: myMember,
       inviteId,
+      maxUses: options.maxUses,
       pexServers: this.serverDiscovery?.getHandshakeServers(),
       peerCapabilities: options.peerCapabilities,
       historySyncMode: options.historySyncMode,
@@ -401,6 +407,24 @@ export class SyncProtocol {
       return;
     }
 
+    // Authoritative max-uses enforcement (INV-MAXUSES). The joiner-local
+    // localStorage counter is only a soft hint; the inviter is the source of
+    // truth and rejects requests once a limited-use invite is exhausted.
+    // Already-present members re-joining do not consume a use (they fall through
+    // to addMember, which rejects with "Member already exists").
+    const alreadyMember = workspace.members.some((m) => m.peerId === msg.member.peerId);
+    const inviteUsageKey = msg.inviteId ? `${workspace.id}:${msg.inviteId}` : '';
+    if (!alreadyMember && inviteUsageKey && msg.maxUses && msg.maxUses > 0) {
+      const currentUses = this.inviteUsageCounts.get(inviteUsageKey) ?? 0;
+      if (currentUses >= msg.maxUses) {
+        this.sendFn(fromPeerId, {
+          type: 'workspace-sync',
+          sync: { type: 'join-rejected', reason: 'This invite has reached its maximum uses' } as SyncMessage,
+        });
+        return;
+      }
+    }
+
     // Add member to workspace
     const result = this.workspaceManager.addMember(workspace.id, msg.member);
 
@@ -410,6 +434,14 @@ export class SyncProtocol {
         sync: { type: 'join-rejected', reason: result.error || 'Failed to join' } as SyncMessage,
       });
       return;
+    }
+
+    // Count this successful (genuinely new) join against the invite's max-uses
+    // budget. Placed AFTER addMember succeeds but BEFORE the shell-join
+    // early-return below, so BOTH the shell-join path and the full-snapshot path
+    // consume exactly one use (and a failed/duplicate add never consumes one).
+    if (inviteUsageKey && msg.maxUses && msg.maxUses > 0) {
+      this.inviteUsageCounts.set(inviteUsageKey, (this.inviteUsageCounts.get(inviteUsageKey) ?? 0) + 1);
     }
 
     const exportedWorkspace = this.workspaceManager.exportWorkspace(workspace.id)!;

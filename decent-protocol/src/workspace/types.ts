@@ -202,6 +202,12 @@ export type SyncMessage =
       inviteCode: string;
       member: WorkspaceMember;
       inviteId?: string;
+      /**
+       * Max-uses limit baked into the invite link. Sent so the host (inviter)
+       * can enforce single-/limited-use invites authoritatively, instead of
+       * relying on the trivially-bypassable joiner-local counter.
+       */
+      maxUses?: number;
       pexServers?: PEXServer[];
       peerCapabilities?: PeerCapabilities;
       historySyncMode?: 'legacy' | 'paged';

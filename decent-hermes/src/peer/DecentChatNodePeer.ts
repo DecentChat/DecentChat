@@ -1044,7 +1044,11 @@ export class DecentChatNodePeer {
         joinedAt: Date.now(),
       };
 
-      this.syncProtocol.requestJoin(invite.peerId, invite.inviteCode, member, invite.inviteId);
+      // Forward the invite's maxUses so the host can enforce limited-use invites
+      // authoritatively (INV-MAXUSES); the host counts our join against the budget.
+      this.syncProtocol.requestJoin(invite.peerId, invite.inviteCode, member, invite.inviteId, {
+        maxUses: invite.maxUses,
+      });
       this.opts.log?.info(`[decentchat-peer] join request sent to ${invite.peerId}`);
     } catch (err) {
       this.opts.log?.error?.(`[decentchat-peer] join failed: ${String(err)}`);

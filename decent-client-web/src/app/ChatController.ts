@@ -6829,7 +6829,11 @@ export class ChatController {
         throw new Error(msg);
       }
 
-      // Check max uses (tracked in localStorage per invite code)
+      // Check max uses — SOFT HINT ONLY. This joiner-local localStorage counter
+      // is trivially bypassable (clear storage / different device); authoritative
+      // enforcement happens host-side on the join-request (see SyncProtocol /
+      // MobileController handleJoinRequest, INV-MAXUSES). Kept here as an early,
+      // friendlier rejection before we bother the inviter.
       if (inviteData.maxUses && inviteData.maxUses > 0) {
         const usageKey = buildInviteUsageStorageKey(inviteData.inviteCode);
         const currentUses = parseInt(localStorage.getItem(usageKey) || '0', 10);
