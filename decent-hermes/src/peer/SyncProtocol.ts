@@ -76,6 +76,10 @@ export type SyncEvent =
   | { type: 'workspace-deleted'; workspaceId: string; deletedBy: string }
   | { type: 'workspace-joined'; workspace: Workspace; messageHistory: Record<string, SyncedHistoryMessage[]>; snapshot?: WorkspaceSnapshot }
   | { type: 'join-rejected'; reason: string }
+  // Emitted when an outstanding join-request is never acknowledged (no
+  // join-accepted/-rejected) after a bounded series of resends, so the consumer
+  // can roll back a provisional join instead of hanging on a dropped ack.
+  | { type: 'join-timeout'; targetPeerId: string; inviteCode: string; attempts: number }
   | { type: 'message-received'; channelId: string; message: PlaintextMessage }
   | { type: 'sync-complete'; workspaceId: string };
 
@@ -89,7 +93,28 @@ const DEFAULT_CAPABILITY_WAIT_MS = 800;
 const DEFAULT_NEGENTROPY_BATCH_SIZE = 50;
 const EMPTY_NEGENTROPY_FINGERPRINT = '0'.repeat(64);
 
+/**
+ * Tracks an outstanding join-request so a dropped join-accepted/-rejected does
+ * not hang the joiner forever. Schedules a bounded series of resends with
+ * backoff; when exhausted a `join-timeout` SyncEvent is emitted. Cleared the
+ * moment a join-accepted/-rejected for the same peer arrives. Mirrors the
+ * protocol-package SyncProtocol so the Hermes peer rolls back uniformly.
+ */
+interface OutstandingJoinRequest {
+  targetPeerId: string;
+  inviteCode: string;
+  build: () => SyncMessage;
+  attempts: number;
+  maxAttempts: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
 export class SyncProtocol {
+  // Join-request resilience: resend on a bounded backoff before emitting a
+  // `join-timeout`. Indexed by attempt number.
+  private static readonly JOIN_RESEND_DELAYS_MS = [5_000, 10_000, 15_000];
+  private static readonly JOIN_MAX_ATTEMPTS = 3;
+
   private workspaceManager: WorkspaceManager;
   private messageStore: MessageStore;
   private sendFn: SendFn;
@@ -114,6 +139,9 @@ export class SyncProtocol {
   // Mirrors the protocol-package SyncProtocol so a Hermes-hosted workspace enforces
   // limited-use invites authoritatively (INV-MAXUSES).
   private inviteUsageCounts = new Map<string, number>();
+  // Outstanding join-requests keyed by inviteCode; lets a dropped accept/reject
+  // time out instead of hanging the joiner forever.
+  private outstandingJoinRequests = new Map<string, OutstandingJoinRequest>();
 
   constructor(
     workspaceManager: WorkspaceManager,
@@ -157,9 +185,12 @@ export class SyncProtocol {
         await this.handleJoinRequest(fromPeerId, msg);
         break;
       case 'join-accepted':
+        // A response arrived: stop resending / time-out tracking for this peer.
+        this.resolveOutstandingJoinsFrom(fromPeerId);
         await this.handleJoinAccepted(fromPeerId, msg);
         break;
       case 'join-rejected':
+        this.resolveOutstandingJoinsFrom(fromPeerId);
         this.onEvent({ type: 'join-rejected', reason: msg.reason });
         break;
       case 'member-joined':
@@ -201,15 +232,93 @@ export class SyncProtocol {
     inviteId?: string,
     options: { maxUses?: number } = {},
   ): void {
-    const msg: SyncMessage = {
+    const build = (): SyncMessage => ({
       type: 'join-request',
       inviteCode,
       member: myMember,
       inviteId,
       maxUses: options.maxUses,
       pexServers: this.serverDiscovery?.getHandshakeServers(),
+    });
+
+    // Replace any prior in-flight request for this invite (e.g. a manual retry).
+    this.clearOutstandingJoin(inviteCode);
+
+    const pending: OutstandingJoinRequest = {
+      targetPeerId,
+      inviteCode,
+      build,
+      attempts: 1,
+      maxAttempts: SyncProtocol.JOIN_MAX_ATTEMPTS,
+      timer: null,
     };
-    this.sendFn(targetPeerId, { type: 'workspace-sync', sync: msg });
+    this.outstandingJoinRequests.set(inviteCode, pending);
+
+    this.sendFn(targetPeerId, { type: 'workspace-sync', sync: build() });
+    this.scheduleJoinResend(pending);
+  }
+
+  /**
+   * Schedule the next bounded resend (or the final timeout) for an outstanding
+   * join-request. The pending entry is cleared by resolveOutstandingJoinsFrom()/
+   * clearOutstandingJoin() the moment a join-accepted/-rejected arrives.
+   */
+  private scheduleJoinResend(pending: OutstandingJoinRequest): void {
+    const delayIndex = Math.min(pending.attempts - 1, SyncProtocol.JOIN_RESEND_DELAYS_MS.length - 1);
+    const delay = SyncProtocol.JOIN_RESEND_DELAYS_MS[delayIndex]!;
+
+    pending.timer = setTimeout(() => {
+      // Bail if the request was already resolved/replaced.
+      if (this.outstandingJoinRequests.get(pending.inviteCode) !== pending) return;
+
+      if (pending.attempts >= pending.maxAttempts) {
+        this.outstandingJoinRequests.delete(pending.inviteCode);
+        this.onEvent({
+          type: 'join-timeout',
+          targetPeerId: pending.targetPeerId,
+          inviteCode: pending.inviteCode,
+          attempts: pending.attempts,
+        });
+        return;
+      }
+
+      pending.attempts += 1;
+      this.sendFn(pending.targetPeerId, { type: 'workspace-sync', sync: pending.build() });
+      this.scheduleJoinResend(pending);
+    }, delay);
+
+    // Don't keep the host process alive purely for a pending join timer.
+    (pending.timer as { unref?: () => void })?.unref?.();
+  }
+
+  /** Clear (and stop the timer for) any outstanding join-request for an invite. */
+  private clearOutstandingJoin(inviteCode: string): void {
+    const pending = this.outstandingJoinRequests.get(inviteCode);
+    if (!pending) return;
+    if (pending.timer) clearTimeout(pending.timer);
+    this.outstandingJoinRequests.delete(inviteCode);
+  }
+
+  /**
+   * Resolve outstanding join-requests targeting a peer once they reply with a
+   * join-accepted/-rejected. A joiner only has one in-flight request per peer,
+   * so matching on targetPeerId is sufficient and robust to accept payloads
+   * that don't echo the invite code.
+   */
+  private resolveOutstandingJoinsFrom(fromPeerId: string): void {
+    for (const [inviteCode, pending] of this.outstandingJoinRequests) {
+      if (pending.targetPeerId !== fromPeerId) continue;
+      if (pending.timer) clearTimeout(pending.timer);
+      this.outstandingJoinRequests.delete(inviteCode);
+    }
+  }
+
+  /** Stop tracking all outstanding join-requests (e.g. on teardown). */
+  cancelOutstandingJoins(): void {
+    for (const pending of this.outstandingJoinRequests.values()) {
+      if (pending.timer) clearTimeout(pending.timer);
+    }
+    this.outstandingJoinRequests.clear();
   }
 
   broadcastMemberJoined(workspaceId: string, member: WorkspaceMember, connectedPeerIds: string[]): void {

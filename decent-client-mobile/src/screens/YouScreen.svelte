@@ -1,10 +1,10 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import ScreenHeader from '../components/ScreenHeader.svelte';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
-  import { activeWorkspaceId, myAlias, myPeerId, workspaces } from '../stores/appState';
+  import { activeWorkspaceId, joinError, myAlias, myPeerId, workspaces } from '../stores/appState';
   import { OnboardingController } from '../app/OnboardingController';
   import type { MobileController } from '../app/MobileController';
   import type { NotificationPermission } from '../native/notifications';
@@ -24,7 +24,7 @@
 
   let joinInviteInput = $state('');
   let joinInFlight = $state(false);
-  let joinFeedback = $state<{ kind: 'success' | 'error'; message: string } | null>(null);
+  let joinFeedback = $state<{ kind: 'success' | 'error' | 'info'; message: string } | null>(null);
 
   let inviteWorkspaceId = $state<string | null>(null);
   let inviteFeedback = $state<{ kind: 'success' | 'error'; message: string } | null>(null);
@@ -36,8 +36,23 @@
   let notificationsSupported = $state(false);
   let notificationPermission = $state<NotificationPermission>('default');
 
+  // A rolled-back provisional join (rollbackUnvalidatedJoin) writes appState.joinError.
+  // Surface it here so a join that nobody could sync from is reported as a
+  // retryable error rather than vanishing silently (JOIN-MOB-FALSE-SUCCESS).
+  const unsubscribeJoinError = joinError.subscribe((error) => {
+    if (!error) return;
+    joinInFlight = false;
+    joinFeedback = { kind: 'error', message: error.message };
+    // Consume the error so it doesn't re-fire on remount.
+    joinError.set(null);
+  });
+
   onMount(() => {
     void refreshNotificationState();
+  });
+
+  onDestroy(() => {
+    unsubscribeJoinError();
   });
 
   async function refreshNotificationState(): Promise<void> {
@@ -174,9 +189,14 @@
       const result = await controller.joinWorkspace(invite);
       if (result.success) {
         joinInviteInput = '';
+        // A provisional join still needs an authoritative workspace-state from a
+        // peer before it is confirmed. Report "joining…" rather than a premature
+        // "joined" so we never claim success when nobody is online to sync from.
         joinFeedback = {
-          kind: 'success',
-          message: 'Workspace joined.',
+          kind: result.provisional ? 'info' : 'success',
+          message: result.provisional
+            ? 'Joining workspace… syncing with peers.'
+            : 'Workspace joined.',
         };
       } else {
         joinFeedback = {
@@ -639,6 +659,10 @@
 
   .feedback[data-kind='error'] {
     color: #ff8c8c;
+  }
+
+  .feedback[data-kind='info'] {
+    color: var(--color-text-secondary, #9aa4b2);
   }
 
   .app-meta {

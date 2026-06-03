@@ -215,6 +215,27 @@ export class DecentChatNodePeer {
   private readonly opts: DecentChatNodePeerOptions;
   private readonly pendingMediaRequests = new Map<string, PendingMediaRequest>();
   private readonly pendingPreKeyBundleFetches = new Map<string, PendingPreKeyBundleFetch>();
+  // JOIN-HERMES-SUCCESS-MISDETECT: track the outcome of in-flight joins so a
+  // dropped/rejected join no longer looks identical to a successful one. Keyed
+  // by workspaceId for accepts and by inviteId for terminal rejections (so a
+  // permanently-revoked invite is not retried forever).
+  private readonly lastJoinResultByWorkspace = new Map<
+    string,
+    { status: 'accepted' | 'rejected'; reason?: string }
+  >();
+  private readonly permanentlyRejectedInvites = new Set<string>();
+  // Resolvers for an in-flight joinWorkspace awaiting a join-accepted /
+  // join-rejected / join-timeout, keyed by the inviter's peerId.
+  private readonly pendingJoinResolvers = new Map<
+    string,
+    { resolve: (outcome: 'accepted' | 'rejected' | 'timeout') => void; timer: ReturnType<typeof setTimeout> }
+  >();
+  // Invite context for in-flight joins, keyed by inviter peerId, so a
+  // join-rejected/-timeout event can be attributed to the right workspace/invite.
+  private readonly pendingJoinInviterContext = new Map<
+    string,
+    { workspaceId?: string; inviteId?: string }
+  >();
   private readonly publishedPreKeyVersionByWorkspace = new Map<string, string>();
   private readonly decryptRecoveryAtByPeer = new Map<string, number>();
   private readonly connectHandshakeAtByPeer = new Map<string, number>();
@@ -562,8 +583,18 @@ export class DecentChatNodePeer {
     });
   }
 
-  private shouldAttemptInviteJoin(invite: { peerId?: string; workspaceId?: string }): boolean {
+  private shouldAttemptInviteJoin(invite: { peerId?: string; workspaceId?: string; inviteId?: string }): boolean {
     if (!invite.peerId) {
+      return false;
+    }
+
+    // Never re-attempt an invite that was permanently rejected (revoked /
+    // expired / banned / invalid), nor a workspace whose join already failed
+    // terminally — retrying can only fail again.
+    if (invite.inviteId && this.permanentlyRejectedInvites.has(invite.inviteId)) {
+      return false;
+    }
+    if (invite.workspaceId && this.lastJoinResultByWorkspace.get(invite.workspaceId)?.status === 'rejected') {
       return false;
     }
 
@@ -1017,22 +1048,40 @@ export class DecentChatNodePeer {
     }
   }
 
+  // How long joinWorkspace awaits a join-accepted before treating the attempt
+  // as lost so the retry loop can re-issue the request.
+  private static readonly JOIN_ACCEPT_TIMEOUT_MS = 30_000;
+  // Rejection reasons that are permanent: retrying can never succeed, so the
+  // invite is marked dead and the retry loop must stop.
+  private static readonly PERMANENT_REJECTION_PATTERNS = [
+    'revoked',
+    'expired',
+    'banned',
+    'invalid invite',
+    'invite code not found',
+    'maximum uses',
+  ];
+
   async joinWorkspace(inviteUri: string): Promise<void> {
     if (!this.syncProtocol || !this.transport) return;
 
+    const invite = (() => { try { return InviteURI.decode(inviteUri); } catch { return null; } })();
+    if (!invite?.peerId) {
+      this.opts.log?.warn?.('[decentchat-peer] invite missing peer ID; cannot auto-join');
+      return;
+    }
+
+    // Validate invite expiration up front (terminal — never retry an expired invite).
+    if (InviteURI.isExpired(invite)) {
+      this.opts.log?.warn?.('[decentchat-peer] invite has expired; skipping join');
+      if (invite.inviteId) this.permanentlyRejectedInvites.add(invite.inviteId);
+      if (invite.workspaceId) {
+        this.lastJoinResultByWorkspace.set(invite.workspaceId, { status: 'rejected', reason: 'expired' });
+      }
+      throw new Error('invite expired');
+    }
+
     try {
-      const invite = InviteURI.decode(inviteUri);
-      if (!invite.peerId) {
-        this.opts.log?.warn?.('[decentchat-peer] invite missing peer ID; cannot auto-join');
-        return;
-      }
-
-      // Validate invite expiration
-      if (InviteURI.isExpired(invite)) {
-        this.opts.log?.warn?.('[decentchat-peer] invite has expired; skipping join');
-        return;
-      }
-
       await this.transport.connect(invite.peerId);
 
       const member: WorkspaceMember = {
@@ -1044,15 +1093,83 @@ export class DecentChatNodePeer {
         joinedAt: Date.now(),
       };
 
+      // Await the actual join-accepted/-rejected/-timeout outcome rather than
+      // returning the instant the request is sent (transport-connect != join-accepted).
+      this.pendingJoinInviterContext.set(invite.peerId, {
+        workspaceId: invite.workspaceId,
+        inviteId: invite.inviteId,
+      });
+      const outcome = this.awaitJoinOutcome(invite.peerId);
       // Forward the invite's maxUses so the host can enforce limited-use invites
       // authoritatively (INV-MAXUSES); the host counts our join against the budget.
       this.syncProtocol.requestJoin(invite.peerId, invite.inviteCode, member, invite.inviteId, {
         maxUses: invite.maxUses,
       });
       this.opts.log?.info(`[decentchat-peer] join request sent to ${invite.peerId}`);
+
+      const result = await outcome;
+      if (result === 'rejected') {
+        // A terminal rejection was recorded by handleSyncEvent; surface it so the
+        // retry loop stops instead of silently "succeeding".
+        throw new Error('join rejected');
+      }
+      if (result === 'timeout') {
+        // Lost join-accepted: signal the retry loop to re-issue the request.
+        throw new Error('join not acknowledged (timeout)');
+      }
+      // result === 'accepted' -> resolve normally.
     } catch (err) {
+      this.pendingJoinInviterContext.delete(invite.peerId);
       this.opts.log?.error?.(`[decentchat-peer] join failed: ${String(err)}`);
+      throw err;
     }
+  }
+
+  /**
+   * Resolve once a join-accepted (workspace-joined), join-rejected, or
+   * join-timeout event for this inviter arrives, or after a local fallback
+   * timeout. Returns the outcome so joinWorkspace can distinguish accepted /
+   * rejected / lost.
+   */
+  private awaitJoinOutcome(inviterPeerId: string): Promise<'accepted' | 'rejected' | 'timeout'> {
+    // Replace any prior waiter for this peer.
+    const existing = this.pendingJoinResolvers.get(inviterPeerId);
+    if (existing) {
+      clearTimeout(existing.timer);
+      this.pendingJoinResolvers.delete(inviterPeerId);
+    }
+
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingJoinResolvers.delete(inviterPeerId);
+        this.pendingJoinInviterContext.delete(inviterPeerId);
+        resolve('timeout');
+      }, DecentChatNodePeer.JOIN_ACCEPT_TIMEOUT_MS);
+      (timer as { unref?: () => void })?.unref?.();
+
+      this.pendingJoinResolvers.set(inviterPeerId, {
+        resolve: (outcome) => {
+          clearTimeout(timer);
+          this.pendingJoinResolvers.delete(inviterPeerId);
+          this.pendingJoinInviterContext.delete(inviterPeerId);
+          resolve(outcome);
+        },
+        timer,
+      });
+    });
+  }
+
+  /** Resolve any in-flight join waiters with the given outcome. */
+  private resolvePendingJoins(outcome: 'accepted' | 'rejected' | 'timeout'): void {
+    for (const pending of [...this.pendingJoinResolvers.values()]) {
+      pending.resolve(outcome);
+    }
+    this.pendingJoinResolvers.clear();
+  }
+
+  private isPermanentRejection(reason: string | undefined): boolean {
+    const normalized = (reason || '').toLowerCase();
+    return DecentChatNodePeer.PERMANENT_REJECTION_PATTERNS.some((pattern) => normalized.includes(pattern));
   }
 
   destroy(): void {
@@ -1081,6 +1198,15 @@ export class DecentChatNodePeer {
       pending.resolve(false);
     }
     this.pendingPreKeyBundleFetches.clear();
+
+    // Release any in-flight join waiters and stop SyncProtocol's resend timers.
+    for (const pending of this.pendingJoinResolvers.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.pendingJoinResolvers.clear();
+    this.pendingJoinInviterContext.clear();
+    this.syncProtocol?.cancelOutstandingJoins();
+
     this.botHuddle?.destroy();
     this.botHuddle = null;
     this.signingKeyPair = null;
@@ -2923,6 +3049,9 @@ export class DecentChatNodePeer {
     switch (event.type) {
       case 'workspace-joined': {
         this.opts.log?.info(`[decentchat-peer] joined workspace: ${event.workspace.id}`);
+        // Authoritative confirmation: record success and release any join waiter.
+        this.lastJoinResultByWorkspace.set(event.workspace.id, { status: 'accepted' });
+        this.resolvePendingJoins('accepted');
         this.persistWorkspaces();
         this.recordManifestDomain('workspace-manifest', event.workspace.id, {
           operation: 'update',
@@ -3004,9 +3133,42 @@ export class DecentChatNodePeer {
         });
         break;
       }
-      case 'join-rejected':
-        this.opts.log?.warn?.(`[decentchat-peer] join REJECTED: ${(event as any).reason || 'unknown reason'}`);
+      case 'join-rejected': {
+        const reason = (event as any).reason || 'unknown reason';
+        this.opts.log?.warn?.(`[decentchat-peer] join REJECTED: ${reason}`);
+        // Record the rejection against every workspace whose join is in flight,
+        // and (for permanent reasons) mark the invite dead so it is not retried.
+        const permanent = this.isPermanentRejection(reason);
+        for (const inviterPeerId of this.pendingJoinInviterContext.keys()) {
+          const ctx = this.pendingJoinInviterContext.get(inviterPeerId);
+          if (ctx?.workspaceId) {
+            this.lastJoinResultByWorkspace.set(ctx.workspaceId, { status: 'rejected', reason });
+          }
+          if (permanent && ctx?.inviteId) {
+            this.permanentlyRejectedInvites.add(ctx.inviteId);
+          }
+        }
+        this.resolvePendingJoins('rejected');
         break;
+      }
+      case 'join-timeout': {
+        // The SyncProtocol gave up after exhausting its bounded resends. Roll the
+        // in-flight join back uniformly: surface it and release any waiter so the
+        // retry loop (joinWorkspaceWithRetry) can re-issue or give up.
+        const { targetPeerId, inviteCode, attempts } = event;
+        this.opts.log?.warn?.(
+          `[decentchat-peer] join TIMED OUT after ${attempts} attempt(s) to ${targetPeerId} (invite ${inviteCode})`,
+        );
+        const ctx = this.pendingJoinInviterContext.get(targetPeerId);
+        if (ctx?.workspaceId && !this.lastJoinResultByWorkspace.has(ctx.workspaceId)) {
+          // Transient: don't mark terminal so the retry loop may try again.
+          this.opts.log?.info?.(
+            `[decentchat-peer] join to workspace ${ctx.workspaceId} unacknowledged; will retry if attempts remain`,
+          );
+        }
+        this.resolvePendingJoins('timeout');
+        break;
+      }
       case 'sync-complete':
       default:
         break;
