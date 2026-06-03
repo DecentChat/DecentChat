@@ -14,6 +14,29 @@ function createItems(count: number, startId = 1, startTime = 1000): NegentropyIt
   }));
 }
 
+// Deterministic PRNG (mulberry32) so shuffle-based failures reproduce.
+// Override with NEGENTROPY_SEED to explore other orderings.
+function seededRandom(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Fisher–Yates shuffle driven by a seeded PRNG (stable across runs).
+function seededShuffle<T>(input: readonly T[], rng: () => number): T[] {
+  const arr = [...input];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
 test('Negentropy - Empty > empty sets have matching fingerprints', async () => {
   const alice = new Negentropy();
   const bob = new Negentropy();
@@ -83,8 +106,9 @@ test('Negentropy - Large Diff > handles 50% overlap efficiently', async () => {
 test('Negentropy - Ordering > handles out-of-order insertion', async () => {
   const items = createItems(100);
 
-  // Shuffle items
-  const shuffled = [...items].sort(() => Math.random() - 0.5);
+  // Shuffle items deterministically so a bad ordering reproduces on re-run.
+  const seed = Number(process.env.NEGENTROPY_SEED || 0x1a2b3c4d);
+  const shuffled = seededShuffle(items, seededRandom(seed));
 
   const alice = new Negentropy();
   const bob = new Negentropy();

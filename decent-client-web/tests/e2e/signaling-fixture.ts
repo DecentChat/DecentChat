@@ -1,34 +1,77 @@
 /**
  * Signaling Server Fixture — manages PeerJS signaling server lifecycle for E2E tests
  *
- * Starts a real PeerJS signaling server on a test port before tests run,
- * and tears it down after. Provides connection status tracking for assertions.
+ * Starts a real PeerJS signaling server on a dynamically-allocated port before
+ * tests run, and tears it down after. Provides connection status tracking for
+ * assertions. The port is chosen via listen(0) (ephemeral OS allocation) so
+ * parallel runs never collide on a fixed port.
  */
 
 import type { ChildProcess } from 'child_process';
 import { spawn } from 'child_process';
+import { createServer } from 'node:net';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-const SIGNAL_PORT = 9000;
 const _dirname = typeof __dirname !== 'undefined'
   ? __dirname
   : path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(_dirname, '..', '..', '..');
 
 let signalingProcess: ChildProcess | null = null;
+let signalingPort = 0;
+
+/**
+ * Ask the OS for a free ephemeral port via listen(0), then release it so the
+ * signaling server can bind it. There is a tiny TOCTOU window, but it is far
+ * safer than a hardcoded port for parallel/concurrent test runs.
+ */
+async function allocateFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.unref();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      if (address && typeof address === 'object') {
+        const { port } = address;
+        probe.close(() => resolve(port));
+      } else {
+        probe.close(() => reject(new Error('Failed to allocate ephemeral port')));
+      }
+    });
+  });
+}
+
+/**
+ * The port the signaling server was started on. Throws if not started.
+ */
+export function getSignalingPort(): number {
+  if (!signalingPort) throw new Error('Signaling server not started');
+  return signalingPort;
+}
+
+/**
+ * The base URL of the running signaling server.
+ */
+export function getSignalingUrl(): string {
+  return `http://127.0.0.1:${getSignalingPort()}`;
+}
 
 /**
  * Start the signaling server for tests.
  * Returns when the server is ready to accept connections.
  */
-export async function startSignalingServer(): Promise<void> {
-  if (signalingProcess) return; // Already running
+export async function startSignalingServer(): Promise<number> {
+  if (signalingProcess) return signalingPort; // Already running
+
+  signalingPort = await allocateFreePort();
+  const port = signalingPort;
 
   return new Promise((resolve, reject) => {
     const proc = spawn('bun', ['run', 'scripts/signaling-server.ts'], {
       cwd: ROOT_DIR,
-      env: { ...process.env, SIGNAL_PORT: String(SIGNAL_PORT) },
+      env: { ...process.env, SIGNAL_PORT: String(port) },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
@@ -42,7 +85,7 @@ export async function startSignalingServer(): Promise<void> {
       const msg = data.toString();
       if (msg.includes('signaling server running')) {
         clearTimeout(timeout);
-        resolve();
+        resolve(port);
       }
     });
 
@@ -77,6 +120,7 @@ export async function stopSignalingServer(): Promise<void> {
   return new Promise((resolve) => {
     const proc = signalingProcess!;
     signalingProcess = null;
+    signalingPort = 0;
 
     proc.on('exit', () => resolve());
 
@@ -96,7 +140,7 @@ export async function stopSignalingServer(): Promise<void> {
  */
 export async function isSignalingServerReady(): Promise<boolean> {
   try {
-    const response = await fetch(`http://localhost:${SIGNAL_PORT}/peerjs`);
+    const response = await fetch(`${getSignalingUrl()}/peerjs`);
     return response.ok || response.status === 404; // PeerJS returns 404 on base path but server is up
   } catch {
     return false;
