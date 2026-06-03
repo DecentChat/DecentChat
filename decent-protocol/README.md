@@ -6,7 +6,7 @@ No servers required. Peers connect directly, encrypt everything end-to-end, and 
 
 ## What's in the box
 
-- **Identity** -- BIP39 seed phrases, deterministic HD key derivation (P-256), device linking, recovery URIs
+- **Identity** -- DecentChat mnemonic seed phrases (BIP39 wordlist, DecentChat-specific checksum — *not* BIP39-interoperable), deterministic HD key derivation (P-256), device linking, recovery URIs
 - **Crypto** -- ECDH + AES-GCM-256 encryption, ECDSA signatures, Double Ratchet (Signal-style forward secrecy), pre-key bundles
 - **CRDT + sync** -- Vector clocks, message CRDTs, Negentropy set reconciliation for efficient sync
 - **Workspaces** -- Multi-workspace management, channels, DMs, member directories, roles and permissions

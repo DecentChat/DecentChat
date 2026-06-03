@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, mock, test } from 'bun:test';
-import type { AttachmentMeta } from '@decentchat/protocol';
+import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
+import type { AttachmentMeta, InviteData } from '@decentchat/protocol';
+import { CryptoManager, InviteURI, signInvite } from '@decentchat/protocol';
 import { get } from 'svelte/store';
 import { MobileController } from '../src/app/MobileController';
 import * as appState from '../src/stores/appState';
@@ -727,4 +728,254 @@ describe('MobileController outbox + sync + receipts', () => {
     expect(storePeerPreKeyBundle).toHaveBeenCalledWith('peer-target', expect.any(Object));
   });
 
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// JOIN-MOB-NO-VALIDATION + JOIN-MOB-FALSE-SUCCESS
+//
+// joinWorkspace() must mirror the web client's invite-security validation and
+// roll back a provisional join that no peer ever confirms. These tests are
+// red-before / green-after the Cluster B mobile changes.
+// ───────────────────────────────────────────────────────────────────────────
+
+function makeJoinController(): MobileController {
+  const controller = createController();
+  // joinWorkspace reads this.myPublicKey (normally set during init()).
+  (controller as any).myPublicKey = 'pub-me';
+  const persistent = controller.persistentStore as any;
+  persistent.saveWorkspace = async () => {};
+  persistent.deleteWorkspace = async () => {};
+  persistent.saveMessages = async () => {};
+  persistent.saveSetting = async () => {};
+  persistent.remapChannelMessages = async () => {};
+  return controller;
+}
+
+async function buildSignedInvite(overrides: Partial<InviteData> = {}): Promise<{
+  invite: InviteData;
+  url: string;
+  signingPublicKey: string;
+}> {
+  const crypto = new CryptoManager();
+  const signingKeyPair = await crypto.generateSigningKeyPair();
+  const signingPublicKey = await crypto.exportPublicKey(signingKeyPair.publicKey);
+
+  const base: InviteData = {
+    host: 'signal.example',
+    port: 443,
+    inviteCode: 'INVITECODE1',
+    secure: true,
+    path: '/peerjs',
+    fallbackServers: [],
+    turnServers: [],
+    peerId: 'inviter-peer',
+    publicKey: signingPublicKey,
+    transportPublicKey: 'inviter-transport-key',
+    workspaceId: 'ws-remote-1',
+    workspaceName: 'Remote Team',
+    inviteId: 'invite-id-1',
+    inviterId: 'inviter-peer',
+    expiresAt: Date.now() + 60_000,
+    maxUses: 0,
+    ...overrides,
+  };
+
+  base.signature = await signInvite(signingKeyPair.privateKey, base);
+  const url = InviteURI.encode(base, 'localhost:5173');
+  return { invite: base, url, signingPublicKey };
+}
+
+describe('MobileController.joinWorkspace — invite validation (JOIN-MOB-NO-VALIDATION)', () => {
+  test('empty input returns a structured error', async () => {
+    const controller = makeJoinController();
+    expect(await controller.joinWorkspace('   ')).toEqual({ success: false, error: 'Invite is empty' });
+  });
+
+  test('malformed invite returns a structured error', async () => {
+    const controller = makeJoinController();
+    const result = await controller.joinWorkspace('not-a-real-invite!!');
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('Invalid invite code or link');
+  });
+
+  test('missing identity returns a structured error', async () => {
+    const controller = makeJoinController();
+    appState.myPeerId.set(null);
+    const { url } = await buildSignedInvite();
+    const result = await controller.joinWorkspace(url);
+    expect(result).toEqual({ success: false, error: 'Identity not initialized' });
+  });
+
+  test('expired invite is rejected before any workspace is created', async () => {
+    const controller = makeJoinController();
+    const { url } = await buildSignedInvite({ expiresAt: Date.now() - 1_000, signature: undefined });
+    const before = controller.workspaceManager.getAllWorkspaces().length;
+
+    const result = await controller.joinWorkspace(url);
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('This invite link has expired');
+    // No stale shell created.
+    expect(controller.workspaceManager.getAllWorkspaces().length).toBe(before);
+  });
+
+  test('revoked invite is rejected', async () => {
+    const controller = makeJoinController();
+    const { url, invite } = await buildSignedInvite({ signature: undefined });
+
+    // Pre-seed a known workspace whose invite has been revoked. me-peer is the
+    // owner, so it can update permissions to revoke the invite id.
+    const ws = controller.workspaceManager.createWorkspace('Remote Team', 'me-peer', 'Me', 'pub-me', {
+      workspaceId: invite.workspaceId,
+      inviteCode: invite.inviteCode,
+    });
+    controller.workspaceManager.updatePermissions(ws.id, 'me-peer', {
+      revokedInviteIds: [invite.inviteId!],
+    });
+
+    const result = await controller.joinWorkspace(url);
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('This invite link has been revoked by an admin');
+  });
+
+  test('over-used invite (maxUses) is rejected using the shared web-compatible storage key', async () => {
+    const controller = makeJoinController();
+    // window.localStorage is absent in the plain bun test env, so back the
+    // usage counter with an in-memory map to exercise the maxUses branch.
+    const usage = new Map<string, string>();
+    (controller as any).readLocalStorage = (key: string) => usage.get(key) ?? null;
+    (controller as any).writeLocalStorage = (key: string, value: string) => { usage.set(key, value); };
+
+    const { url } = await buildSignedInvite({ maxUses: 1, signature: undefined });
+
+    // Pre-seed the usage counter at the cap so this invite is already exhausted.
+    // The key MUST match web's buildInviteUsageStorageKey ('invite-usage:<code>').
+    usage.set('invite-usage:INVITECODE1', '1');
+
+    const result = await controller.joinWorkspace(url);
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('This invite has reached its maximum uses');
+  });
+
+  test('tampered signature is rejected', async () => {
+    const controller = makeJoinController();
+    const { invite, signingPublicKey } = await buildSignedInvite();
+    // Tamper with a SIGNED field after signing so verification fails. inviteCode
+    // is part of the canonical signed payload.
+    const tampered: InviteData = { ...invite, inviteCode: 'TAMPERED999', publicKey: signingPublicKey };
+    const url = InviteURI.encode(tampered, 'localhost:5173');
+
+    const result = await controller.joinWorkspace(url);
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('This invite link has an invalid signature — it may have been tampered with');
+  });
+
+  test('already-joined invite short-circuits without re-creating a workspace', async () => {
+    const controller = makeJoinController();
+    const { url, invite } = await buildSignedInvite({ signature: undefined });
+
+    const ws = controller.workspaceManager.createWorkspace('Remote Team', 'me-peer', 'Me', 'pub-me', {
+      workspaceId: invite.workspaceId,
+      inviteCode: invite.inviteCode,
+    });
+    // me-peer is already a member (creator).
+    const beforeCount = controller.workspaceManager.getAllWorkspaces().length;
+
+    const result = await controller.joinWorkspace(url);
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('You already joined this workspace');
+    expect(controller.workspaceManager.getAllWorkspaces().length).toBe(beforeCount);
+    expect(get(appState.activeWorkspaceId)).toBe(ws.id);
+  });
+});
+
+describe('MobileController.joinWorkspace — provisional join + rollback (JOIN-MOB-FALSE-SUCCESS)', () => {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+
+  afterEach(() => {
+    (globalThis as any).setTimeout = realSetTimeout;
+    (globalThis as any).clearTimeout = realClearTimeout;
+    appState.joinError.set(null);
+  });
+
+  test('valid invite returns a PROVISIONAL success (not a confirmed join)', async () => {
+    const controller = makeJoinController();
+    const { url } = await buildSignedInvite();
+
+    const result = await controller.joinWorkspace(url);
+    expect(result.success).toBe(true);
+    expect(result.provisional).toBe(true);
+    // A pending validation timer must be armed for the new workspace.
+    const ws = controller.workspaceManager.getAllWorkspaces().find((w) => w.inviteCode === 'INVITECODE1');
+    expect(ws).toBeDefined();
+    expect(controller.isJoinPending(ws!.id)).toBe(true);
+
+    await controller.destroy();
+  });
+
+  test('offline inviter: provisional shell is rolled back after the validation timeout', async () => {
+    // Drive the validation timer manually.
+    let scheduled: (() => void) | null = null;
+    (globalThis as any).setTimeout = ((fn: () => void) => {
+      scheduled = fn;
+      return { unref() { return this; } } as any;
+    }) as typeof setTimeout;
+    (globalThis as any).clearTimeout = (() => {}) as typeof clearTimeout;
+
+    const controller = makeJoinController();
+    const { url } = await buildSignedInvite();
+
+    const result = await controller.joinWorkspace(url);
+    expect(result.success).toBe(true);
+    expect(result.provisional).toBe(true);
+
+    const ws = controller.workspaceManager.getAllWorkspaces().find((w) => w.inviteCode === 'INVITECODE1');
+    expect(ws).toBeDefined();
+
+    // Nobody ever sent authoritative workspace-state. Fire the timeout.
+    expect(scheduled).toBeTruthy();
+    await scheduled!();
+
+    // The provisional workspace is gone and a retryable error is surfaced via the
+    // store that YouScreen subscribes to.
+    expect(controller.workspaceManager.getWorkspace(ws!.id)).toBeUndefined();
+    const joinErr = get(appState.joinError);
+    expect(joinErr).toBeTruthy();
+    expect(joinErr!.retryable).toBe(true);
+    expect(joinErr!.message).toContain('Could not join');
+  });
+
+  test('authoritative workspace-state clears the timer (success only after sync)', async () => {
+    let scheduled: (() => void) | null = null;
+    let cleared = false;
+    (globalThis as any).setTimeout = ((fn: () => void) => {
+      scheduled = fn;
+      return { unref() { return this; }, _t: true } as any;
+    }) as typeof setTimeout;
+    (globalThis as any).clearTimeout = (() => { cleared = true; }) as typeof clearTimeout;
+
+    const controller = makeJoinController();
+    const { url, invite } = await buildSignedInvite();
+
+    await controller.joinWorkspace(url);
+    const ws = controller.workspaceManager.getAllWorkspaces().find((w) => w.inviteCode === 'INVITECODE1')!;
+    expect(controller.isJoinPending(ws.id)).toBe(true);
+
+    // Inviter (owner) delivers authoritative workspace-state with channels.
+    await (controller as any).applyWorkspaceState('inviter-peer', ws.id, {
+      type: 'workspace-state',
+      name: 'Remote Team',
+      inviteCode: invite.inviteCode,
+      channels: [{ id: 'chan-general', name: 'general', type: 'channel' }],
+      members: [
+        { peerId: 'inviter-peer', alias: 'Inviter', publicKey: 'k', role: 'owner' },
+        { peerId: 'me-peer', alias: 'Me', publicKey: 'pub-me', role: 'member' },
+      ],
+    });
+
+    expect(cleared).toBe(true);
+    expect(controller.isJoinPending(ws.id)).toBe(false);
+    // The workspace was NOT rolled back.
+    expect(controller.workspaceManager.getWorkspace(ws.id)).toBeDefined();
+  });
 });

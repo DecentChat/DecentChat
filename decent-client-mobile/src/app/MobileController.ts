@@ -1,5 +1,6 @@
 import { get } from 'svelte/store';
 import {
+  AtRestEncryption,
   ChunkedReceiver,
   ChunkedSender,
   ContactURI,
@@ -16,6 +17,7 @@ import {
   Negentropy,
   PersistentStore,
   SeedPhraseManager,
+  verifyInviteSignature,
   WorkspaceManager,
   type AttachmentMeta,
   type Channel,
@@ -34,6 +36,8 @@ import {
   MessageProtocol,
   buildMessageDeliverySummary,
   buildMessageReceiptInfo,
+  buildInviteUsageStorageKey,
+  hasInviteReachedMaxUses,
   type HandshakeData,
   type MessageDeliverySummary,
   type MessageDeliveryReceiptInfo,
@@ -71,6 +75,8 @@ interface JoinRequestPayload {
   type: 'join-request';
   inviteCode: string;
   member: WorkspaceMember;
+  inviteId?: string;
+  maxUses?: number;
 }
 
 interface JoinAcceptedPayload {
@@ -229,6 +235,11 @@ interface PendingPreKeyBundleFetch {
 
 const NEGENTROPY_QUERY_TIMEOUT_MS = 10_000;
 const PRE_KEY_FETCH_TIMEOUT_MS = 2_500;
+// Mirror of web's JOIN_VALIDATION_TIMEOUT_MS: a provisional join must be
+// confirmed by authoritative workspace-state from the inviter/an existing
+// member within this window, otherwise it is rolled back and a retryable
+// error is surfaced (JOIN-MOB-FALSE-SUCCESS).
+const JOIN_VALIDATION_TIMEOUT_MS = 30_000;
 const PRE_KEY_CUSTODIAN_TARGET = 2;
 const DIRECT_SYNC_CHANNEL_KEY = '__direct__';
 const DIRECT_SYNC_WORKSPACE_PREFIX = '__direct__:';
@@ -276,7 +287,15 @@ export class MobileController {
   private readonly connectedPeers = new Set<string>();
   private readonly readyPeers = new Set<string>();
   private readonly handshakeSent = new Set<string>();
-  private readonly pendingJoinRequests = new Map<string, { inviteCode: string; workspaceId: string }>();
+  private readonly pendingJoinRequests = new Map<string, { inviteCode: string; workspaceId: string; inviteId?: string; maxUses?: number }>();
+  // Host-side authoritative invite-usage counter, keyed by `${workspaceId}:${inviteId}`.
+  // Counts successful joins so limited-use invites are enforced by the inviter
+  // rather than only by the trivially-bypassable joiner-local localStorage counter.
+  private readonly inviteUsageCounts = new Map<string, number>();
+  // Provisional joins awaiting authoritative workspace-state. Mirrors web's
+  // pendingJoinValidationTimers: if no member confirms within the timeout the
+  // local shell is rolled back and a retryable error surfaces.
+  private readonly pendingJoinValidationTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly contactsByPeerId = new Map<string, Contact>();
   private readonly directConversationsById = new Map<string, DirectConversation>();
   private readonly pendingNegentropyQueries = new Map<
@@ -403,7 +422,12 @@ export class MobileController {
       pending.resolve(false);
     }
     this.pendingPreKeyBundleFetches.clear();
-    this.pendingPreKeyBundleFetches.clear();
+
+    for (const timer of this.pendingJoinValidationTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.pendingJoinValidationTimers.clear();
+
     this.revokeAttachmentObjectUrls();
     appState.typingByChannel.set({});
     this.transportReady = false;
@@ -446,7 +470,7 @@ export class MobileController {
     return workspace;
   }
 
-  async joinWorkspace(inviteInput: string): Promise<{ success: boolean; error?: string }> {
+  async joinWorkspace(inviteInput: string): Promise<{ success: boolean; error?: string; provisional?: boolean }> {
     const input = inviteInput.trim();
     if (!input) return { success: false, error: 'Invite is empty' };
 
@@ -457,6 +481,28 @@ export class MobileController {
 
     const myPeerId = get(appState.myPeerId);
     if (!myPeerId) return { success: false, error: 'Identity not initialized' };
+
+    // ── Invite security validation (mirror of web's joinWorkspace block) ──
+    // Reject expired / revoked / over-used / tampered invites BEFORE creating
+    // any local workspace shell so the UI never reports a false success
+    // (JOIN-MOB-NO-VALIDATION).
+    if (parsed.inviteData) {
+      const validation = await this.validateInviteForJoin(parsed.inviteData);
+      if (!validation.ok) {
+        return { success: false, error: validation.error };
+      }
+    }
+
+    // Dedup guard: if we've already joined this workspace, don't re-join.
+    const existingWorkspace =
+      (parsed.inviteData?.workspaceId
+        ? this.workspaceManager.getWorkspace(parsed.inviteData.workspaceId)
+        : null)
+      || this.workspaceManager.validateInviteCode(parsed.inviteCode);
+    if (existingWorkspace && existingWorkspace.members.some((member) => member.peerId === myPeerId)) {
+      this.setActiveWorkspace(existingWorkspace.id);
+      return { success: false, error: 'You already joined this workspace' };
+    }
 
     const myAlias = this.getMyAlias();
     const workspace = this.workspaceManager.createWorkspace(
@@ -514,18 +560,152 @@ export class MobileController {
     }
 
     if (parsed.inviteCode && parsed.inviteData?.peerId) {
+      const inviteId = parsed.inviteData.inviteId;
+      const maxUses = parsed.inviteData.maxUses;
       this.pendingJoinRequests.set(parsed.inviteData.peerId, {
         inviteCode: parsed.inviteCode,
         workspaceId: workspace.id,
+        inviteId,
+        maxUses,
       });
 
       if (this.readyPeers.has(parsed.inviteData.peerId)) {
-        this.sendJoinRequest(parsed.inviteData.peerId, parsed.inviteCode);
+        this.sendJoinRequest(parsed.inviteData.peerId, parsed.inviteCode, { inviteId, maxUses });
         this.pendingJoinRequests.delete(parsed.inviteData.peerId);
       }
     }
 
-    return { success: true };
+    // Provisional join: require authoritative workspace-state within the
+    // timeout, otherwise roll back and surface a retryable error. The success
+    // returned here is provisional — the UI treats the join as confirmed only
+    // once the workspace persists past validation (JOIN-MOB-FALSE-SUCCESS).
+    this.schedulePendingJoinValidation(workspace.id);
+
+    return { success: true, provisional: true };
+  }
+
+  /**
+   * Validate an invite before joining. Mirrors the web client's invite-security
+   * block: expiry, revocation, max-uses, and (optional) signature verification.
+   * Returns `{ ok: false, error }` for any hard failure so the caller can report
+   * `{ success: false, error }` instead of creating a stale workspace shell.
+   */
+  private async validateInviteForJoin(
+    inviteData: InviteData,
+  ): Promise<{ ok: true } | { ok: false; error: string }> {
+    // Expiry.
+    if (InviteURI.isExpired(inviteData)) {
+      return { ok: false, error: 'This invite link has expired' };
+    }
+
+    // Revocation (only enforceable when we already know the workspace locally).
+    const knownWorkspace =
+      (inviteData.workspaceId ? this.workspaceManager.getWorkspace(inviteData.workspaceId) : null)
+      || this.workspaceManager.validateInviteCode(inviteData.inviteCode);
+    if (
+      inviteData.inviteId
+      && knownWorkspace
+      && this.workspaceManager.isInviteRevoked(knownWorkspace.id, inviteData.inviteId)
+    ) {
+      return { ok: false, error: 'This invite link has been revoked by an admin' };
+    }
+
+    // Max uses (tracked locally per invite code — must match web's storage key).
+    if (inviteData.maxUses && inviteData.maxUses > 0) {
+      const usageKey = buildInviteUsageStorageKey(inviteData.inviteCode);
+      const currentUses = Number.parseInt(this.readLocalStorage(usageKey) || '0', 10) || 0;
+      if (hasInviteReachedMaxUses(inviteData.maxUses, currentUses)) {
+        return { ok: false, error: 'This invite has reached its maximum uses' };
+      }
+      this.writeLocalStorage(usageKey, String(currentUses + 1));
+    }
+
+    // Signature (optional — unsigned invites still work for backward compat).
+    if (inviteData.signature && inviteData.publicKey) {
+      const invalidSignatureMessage =
+        'This invite link has an invalid signature — it may have been tampered with';
+      try {
+        const valid = await verifyInviteSignature(inviteData.publicKey, inviteData);
+        if (!valid) {
+          return { ok: false, error: invalidSignatureMessage };
+        }
+      } catch (err) {
+        // Verification failure (not a forged-signature result) is non-fatal:
+        // keep older clients working rather than blocking the join.
+        console.warn('[MobileController] Failed to verify invite signature:', err);
+      }
+    }
+
+    return { ok: true };
+  }
+
+  /**
+   * Require authoritative workspace-state for a provisional join within the
+   * timeout, otherwise roll the join back. Mirrors web's
+   * schedulePendingJoinValidation.
+   */
+  private schedulePendingJoinValidation(workspaceId: string): void {
+    this.clearPendingJoinValidation(workspaceId);
+    const timer = setTimeout(() => {
+      void this.rollbackUnvalidatedJoin(workspaceId);
+    }, JOIN_VALIDATION_TIMEOUT_MS);
+    this.pendingJoinValidationTimers.set(workspaceId, timer);
+  }
+
+  private clearPendingJoinValidation(workspaceId: string): void {
+    const timer = this.pendingJoinValidationTimers?.get(workspaceId);
+    if (timer) {
+      clearTimeout(timer);
+      this.pendingJoinValidationTimers.delete(workspaceId);
+    }
+  }
+
+  /** Confirm a provisional join: clears the rollback timer. */
+  private markJoinValidated(workspaceId: string): void {
+    this.clearPendingJoinValidation(workspaceId);
+  }
+
+  /** True while a join is provisional (awaiting authoritative workspace-state). */
+  isJoinPending(workspaceId: string): boolean {
+    return this.pendingJoinValidationTimers?.has(workspaceId) ?? false;
+  }
+
+  /**
+   * Roll back a provisional join that was never confirmed by an authoritative
+   * workspace-state. Removes the local shell, falls back to another workspace,
+   * and surfaces a retryable error to the UI (read by YouScreen via appState.joinError).
+   */
+  private async rollbackUnvalidatedJoin(workspaceId: string): Promise<void> {
+    if (!this.pendingJoinValidationTimers?.has(workspaceId)) return;
+    this.clearPendingJoinValidation(workspaceId);
+
+    const workspace = this.workspaceManager.getWorkspace(workspaceId);
+    if (!workspace) return;
+
+    const workspaceName = workspace.name || 'workspace';
+
+    for (const channel of workspace.channels) {
+      this.messageStore.clearChannel?.(channel.id);
+    }
+    this.workspaceManager.removeWorkspace(workspaceId);
+    await this.persistentStore.deleteWorkspace(workspaceId);
+
+    // If the rolled-back workspace was active, fall back to a surviving one.
+    if (get(appState.activeWorkspaceId) === workspaceId) {
+      const fallback = this.workspaceManager.getAllWorkspaces()[0];
+      appState.activeWorkspaceId.set(fallback?.id ?? null);
+      if (fallback) {
+        void this.persistentStore.saveSetting('mobile:activeWorkspaceId', fallback.id);
+      }
+    }
+
+    this.syncWorkspaceStores();
+
+    appState.joinError.set({
+      workspaceName,
+      message: `Could not join ${workspaceName}. Nobody was online to sync from — try again later.`,
+      retryable: true,
+    });
   }
 
   /**
@@ -1278,6 +1458,20 @@ export class MobileController {
     this.myPublicKey = await this.cryptoManager.exportPublicKey(ecdhKeyPair.publicKey);
     this.mySigningPublicKey = await this.cryptoManager.exportPublicKey(ecdsaKeyPair.publicKey);
 
+    // PROTO-CRYPTO-02: at-rest encryption from master seed (matches web: derive
+    // the legacy master seed and key the same AES-GCM cipher so persisted message
+    // content is stored as enc:v1:… rather than verbatim plaintext). Mobile —
+    // the most-stolen platform — previously never wired this, leaving message
+    // bodies in plaintext in IndexedDB.
+    try {
+      const { keys: legacyKeys } = await seedPhraseManager.deriveAll(seedPhrase);
+      const atRest = new AtRestEncryption();
+      await atRest.init(legacyKeys.masterSeed);
+      this.persistentStore.setAtRestEncryption(atRest);
+    } catch (err) {
+      console.warn('[MobileController] At-rest encryption init failed:', (err as Error).message);
+    }
+
     appState.myPeerId.set(derived.peerId);
 
     const providedAlias = typeof options.alias === 'string' ? options.alias.trim() : '';
@@ -1917,7 +2111,10 @@ export class MobileController {
 
       const pendingJoin = this.pendingJoinRequests.get(peerId);
       if (pendingJoin) {
-        this.sendJoinRequest(peerId, pendingJoin.inviteCode);
+        this.sendJoinRequest(peerId, pendingJoin.inviteCode, {
+          inviteId: pendingJoin.inviteId,
+          maxUses: pendingJoin.maxUses,
+        });
         this.pendingJoinRequests.delete(peerId);
       }
 
@@ -2043,6 +2240,19 @@ export class MobileController {
     }
 
     const existing = workspace.members.find((item) => item.peerId === peerId);
+
+    // Authoritative max-uses enforcement (INV-MAXUSES). The joiner-local
+    // localStorage counter is only a soft hint; the inviter (host) is the
+    // source of truth. Re-joining members do not consume an additional use.
+    const usageKey = payload.inviteId ? `${workspace.id}:${payload.inviteId}` : '';
+    if (!existing && usageKey && payload.maxUses && payload.maxUses > 0) {
+      const currentUses = this.inviteUsageCounts.get(usageKey) ?? 0;
+      if (currentUses >= payload.maxUses) {
+        reject('This invite has reached its maximum uses');
+        return;
+      }
+    }
+
     if (!existing) {
       const addResult = this.workspaceManager.addMember(workspace.id, {
         peerId,
@@ -2059,6 +2269,10 @@ export class MobileController {
       if (!addResult.success) {
         reject(addResult.error || 'Join rejected');
         return;
+      }
+      // Count this successful join against the invite's max-uses budget.
+      if (usageKey && payload.maxUses && payload.maxUses > 0) {
+        this.inviteUsageCounts.set(usageKey, (this.inviteUsageCounts.get(usageKey) ?? 0) + 1);
       }
     } else {
       existing.alias = alias;
@@ -2093,6 +2307,9 @@ export class MobileController {
   private async handleJoinAccepted(payload: JoinAcceptedPayload): Promise<void> {
     this.workspaceManager.importWorkspace(payload.workspace);
     await this.persistentStore.saveWorkspace(payload.workspace);
+
+    // Authoritative join-accepted from the inviter confirms the provisional join.
+    this.markJoinValidated(payload.workspace.id);
 
     if (payload.messageHistory) {
       const toPersist: PlaintextMessage[] = [];
@@ -2288,6 +2505,24 @@ export class MobileController {
     }
 
     await this.persistentStore.saveWorkspace(workspace);
+
+    // Join validation: the first authoritative workspace-state confirms a
+    // provisional join. Prefer the owner, but in partially-available meshes an
+    // already-member peer providing a valid snapshot is sufficient (mirrors web).
+    // The field is read via optional chaining because security tests build this
+    // controller via Object.create(prototype) (no constructor), leaving the
+    // Map undefined — an unguarded `.has(...)` would throw a TypeError and break
+    // the role-escalation security suite.
+    if (this.pendingJoinValidationTimers?.has(workspace.id)) {
+      const myPeerIdForValidation = get(appState.myPeerId);
+      const iAmMember = workspace.members.some((member) => member.peerId === myPeerIdForValidation);
+      const hasOwnerInState = workspace.members.some((member) => member.role === 'owner');
+      const hasChannels = workspace.channels.length > 0;
+      const memberSnapshotValidated = senderIsKnownMember && hasOwnerInState && hasChannels;
+      if (iAmMember && (senderIsOwner || memberSnapshotValidated)) {
+        this.markJoinValidated(workspace.id);
+      }
+    }
 
     this.syncWorkspaceStores(workspace.id);
     for (const channel of workspace.channels) {
@@ -2579,7 +2814,11 @@ export class MobileController {
     }
   }
 
-  private sendJoinRequest(peerId: string, inviteCode: string): void {
+  private sendJoinRequest(
+    peerId: string,
+    inviteCode: string,
+    options: { inviteId?: string; maxUses?: number } = {},
+  ): void {
     const myPeerId = get(appState.myPeerId);
     const myAlias = this.getMyAlias();
     if (!myPeerId) return;
@@ -2589,6 +2828,8 @@ export class MobileController {
       sync: {
         type: 'join-request',
         inviteCode,
+        inviteId: options.inviteId,
+        maxUses: options.maxUses,
         member: {
           peerId: myPeerId,
           alias: myAlias,

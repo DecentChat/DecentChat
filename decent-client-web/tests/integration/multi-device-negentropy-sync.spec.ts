@@ -90,7 +90,7 @@ async function createWorkspace(page: Page, wsName: string, alias: string): Promi
 }
 
 async function getInviteUrl(page: Page): Promise<string> {
-  return page.evaluate(() => new Promise<string>((resolve) => {
+  const inviteUrl = await page.evaluate(() => new Promise<string>((resolve, reject) => {
     const original = navigator.clipboard.writeText.bind(navigator.clipboard);
     (navigator.clipboard as any).writeText = (text: string) => {
       (navigator.clipboard as any).writeText = original;
@@ -98,8 +98,12 @@ async function getInviteUrl(page: Page): Promise<string> {
       return Promise.resolve();
     };
     document.getElementById('copy-invite')?.click();
-    setTimeout(() => resolve(''), 5000);
+    // Fail loud rather than resolving '' — a silent empty invite masks the
+    // negentropy race this spec exists to catch (ONB-XDEV-03 regression guard).
+    setTimeout(() => reject(new Error('Timed out waiting for invite URL (copy-invite never wrote to clipboard)')), 5000);
   }));
+  expect(inviteUrl).toMatch(/^https?:\/\//);
+  return inviteUrl;
 }
 
 async function joinViaInviteUrl(page: Page, inviteUrl: string, alias: string): Promise<void> {

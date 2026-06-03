@@ -180,7 +180,7 @@ Send a message to the bot from the DecentChat web client — it should respond.
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `seed_phrase` | required | 12-word BIP39 mnemonic (DecentChat-specific checksum) |
+| `seed_phrase` | required | 12-word DecentChat mnemonic (BIP39 wordlist, DecentChat-specific checksum — *not* BIP39-interoperable) |
 | `alias` | `Hermes Agent` | Display name in DecentChat |
 | `signaling_server` | `https://0.peerjs.com/` | PeerJS signaling server |
 | `invites` | `[]` | Invite URLs to auto-join on startup |

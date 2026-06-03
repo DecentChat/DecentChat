@@ -33,7 +33,7 @@ export type { ServerStats } from './workspace/ServerDiscovery';
 export { MessageStore } from './messages/MessageStore';
 export { OfflineQueue } from './messages/OfflineQueue';
 export { CustodyStore } from './messages/CustodyStore';
-export { PRE_KEY_BUNDLE_VERSION } from './messages/PreKeyTypes';
+export { PRE_KEY_BUNDLE_VERSION, serializePreKeyBundleForSigning } from './messages/PreKeyTypes';
 export {
   DEFAULT_PRE_KEY_LIFECYCLE_POLICY,
   decideSignedPreKeyLifecycle,

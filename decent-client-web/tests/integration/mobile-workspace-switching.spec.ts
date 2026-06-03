@@ -43,6 +43,15 @@ async function createUser(browser: Browser): Promise<{ context: BrowserContext; 
 async function createWorkspace(page: Page, name: string, alias: string): Promise<string> {
   const createBtn = page.locator('#create-ws-btn:visible, #ws-rail-add:visible').first();
   await createBtn.click();
+
+  // The empty-state #create-ws-btn opens the create modal directly, but once a
+  // workspace exists #ws-rail-add opens a role=menu popover ("Create workspace" /
+  // "Join workspace"). When that menu appears, pick the Create item first.
+  const createMenuItem = page.getByRole('menuitem', { name: /create workspace/i });
+  if (await createMenuItem.isVisible({ timeout: 2000 }).catch(() => false)) {
+    await createMenuItem.click();
+  }
+
   await page.waitForSelector('.modal', { timeout: 10000 });
   await page.locator('.modal input[name="name"]').fill(name);
   await page.locator('.modal input[name="alias"]').fill(alias);
@@ -100,6 +109,11 @@ test.describe('Mobile workspace switching', () => {
 
       await expect(alice.page.locator('[data-testid="mobile-workspace-tray"]')).toBeVisible();
       await alice.page.locator('[data-testid="mobile-workspace-add"]').click();
+
+      // Tray add opens a role=menu popover ("Create workspace" / "Join workspace"),
+      // not the create modal directly. Pick "Create workspace" to reach the form.
+      await expect(alice.page.locator('.mobile-add-menu[role="menu"]')).toBeVisible();
+      await alice.page.getByRole('menuitem', { name: /create workspace/i }).click();
 
       await expect(alice.page.locator('.modal')).toBeVisible();
       await alice.page.locator('.modal input[name="name"]').fill('Gamma Mobile');

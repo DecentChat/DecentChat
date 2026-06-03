@@ -89,7 +89,8 @@ describe('IdentityManager - Export/Import', () => {
     expect(bundle.encryptedKeys.ciphertext).toBeTruthy();
     expect(bundle.encryptedKeys.iv).toBeTruthy();
     expect(bundle.encryptedKeys.salt).toBeTruthy();
-    expect(bundle.encryptedKeys.iterations).toBe(100000);
+    // PROTO-CRYPTO-09: PBKDF2 iterations meet OWASP 2023 guidance (>=600k).
+    expect(bundle.encryptedKeys.iterations).toBeGreaterThanOrEqual(600000);
   });
 
   test('imports identity with correct passphrase', async () => {
@@ -177,13 +178,75 @@ describe('IdentityManager - Export/Import', () => {
 
   test('bundle is JSON-serializable (for QR/file)', async () => {
     const bundle = await im.exportIdentity(identity, ecdh.privateKey, ecdsa.privateKey, 'pass');
-    
+
     const json = JSON.stringify(bundle);
     const parsed = JSON.parse(json) as IdentityBundle;
 
     // Import from parsed JSON
     const imported = await im.importIdentity(parsed, 'pass');
     expect(imported.identity.identityId).toBe(identity.identityId);
+  });
+
+  // PROTO-CRYPTO-09: harden the identity-export KDF to OWASP 2023 guidance.
+  test('export/import + QR round-trip works at the hardened (>=600k) PBKDF2 count', async () => {
+    const bundle = await im.exportIdentity(identity, ecdh.privateKey, ecdsa.privateKey, 'hardened-pass');
+
+    // Newly exported bundles use the hardened iteration count.
+    expect(bundle.encryptedKeys.iterations).toBeGreaterThanOrEqual(600000);
+
+    // Simulate a device-link QR transfer (serialize → deserialize) and re-import.
+    const qrData = await im.generateDeviceLinkQR(bundle);
+    const parsed = JSON.parse(qrData);
+    expect(parsed.type).toBe('mesh-device-link');
+    expect(parsed.bundle.encryptedKeys.iterations).toBeGreaterThanOrEqual(600000);
+
+    const imported = await im.importIdentity(parsed.bundle as IdentityBundle, 'hardened-pass');
+    expect(imported.identity.identityId).toBe(identity.identityId);
+    expect(imported.ecdhKeyPair.privateKey).toBeTruthy();
+    expect(imported.ecdsaKeyPair.privateKey).toBeTruthy();
+  });
+
+  test('imports legacy bundles exported at the old (100k) iteration count', async () => {
+    // The iteration count is embedded per-bundle, so older exports must still import.
+    // Construct a legacy bundle using the same crypto the manager would have used at 100k.
+    const ecdhPriv = await crypto.subtle.exportKey('pkcs8', ecdh.privateKey);
+    const ecdsaPriv = await crypto.subtle.exportKey('pkcs8', ecdsa.privateKey);
+    const privateKeys = JSON.stringify({
+      ecdh: btoa(String.fromCharCode(...new Uint8Array(ecdhPriv))),
+      ecdsa: btoa(String.fromCharCode(...new Uint8Array(ecdsaPriv))),
+    });
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iterations = 100000;
+    const keyMaterial = await crypto.subtle.importKey(
+      'raw', new TextEncoder().encode('legacy-pass'), 'PBKDF2', false, ['deriveKey']
+    );
+    const derivedKey = await crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt: salt.buffer as ArrayBuffer, iterations, hash: 'SHA-256' },
+      keyMaterial,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const encrypted = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv }, derivedKey, new TextEncoder().encode(privateKeys)
+    );
+    const toB64 = (buf: ArrayBuffer | Uint8Array) =>
+      btoa(String.fromCharCode(...new Uint8Array(buf instanceof Uint8Array ? buf.buffer : buf)));
+    const legacy: IdentityBundle = {
+      version: 1,
+      identity,
+      encryptedKeys: {
+        ciphertext: toB64(encrypted),
+        iv: toB64(iv),
+        salt: toB64(salt),
+        iterations,
+      },
+    };
+
+    const imported = await im.importIdentity(legacy, 'legacy-pass');
+    expect(imported.identity.identityId).toBe(identity.identityId);
+    expect(imported.ecdhKeyPair.privateKey).toBeTruthy();
   });
 });
 

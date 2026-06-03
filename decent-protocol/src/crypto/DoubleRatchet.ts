@@ -1,19 +1,19 @@
 /**
  * DoubleRatchet — Signal-style forward secrecy for P2P messaging
- * 
+ *
  * Combines:
  * 1. Diffie-Hellman ratchet (new ECDH key pair per turn)
  * 2. Symmetric-key ratchet (KDF chain for each message)
- * 
+ *
  * Properties:
  * - Forward secrecy: compromise of current key doesn't reveal past messages
  * - Future secrecy (self-healing): after a DH ratchet step, attacker
  *   who had a key can no longer decrypt future messages
  * - Out-of-order message handling via skipped message keys
- * 
+ *
  * Simplified for P2P (no X3DH prekey bundle — both peers must be online
  * for initial key exchange, which we already require for WebRTC).
- * 
+ *
  * Flow:
  *   1. Initial shared secret from ECDH handshake (already have this)
  *   2. Each message uses a unique message key derived from chain
@@ -178,13 +178,18 @@ export class DoubleRatchet {
     // Skip ahead if needed (out-of-order)
     await skipMessageKeys(state, message.header.messageNumber);
 
-    // Advance receiving chain
+    // Derive this message's key WITHOUT committing the chain advance yet.
     const { messageKey, nextChainKey } = await chainKDF(state.recvChainKey!);
+
+    // Decrypt FIRST, then commit. A duplicate/forged ciphertext (e.g. a
+    // retransmit of an already-consumed message) fails AES-GCM auth here; if we
+    // had advanced recvChainKey/recvCount before decrypting, that rejected
+    // message would silently poison the receiving chain and break the next
+    // genuine message (PROTO-CRYPTO-08). Only advance on success.
+    const plaintext = await aesDecrypt(messageKey, message.ciphertext, message.iv);
     state.recvChainKey = nextChainKey;
     state.recvCount++;
-
-    // Decrypt
-    return aesDecrypt(messageKey, message.ciphertext, message.iv);
+    return plaintext;
   }
 }
 

@@ -301,7 +301,7 @@
       <div class="lp-tech-pills">
         <span class="lp-tech-pill">Signal's Double Ratchet</span>
         <span class="lp-tech-pill">WebRTC P2P</span>
-        <span class="lp-tech-pill">BIP39 Seed Phrases</span>
+        <span class="lp-tech-pill">12-Word Seed Phrases</span>
         <span class="lp-tech-pill">AES-GCM-256</span>
         <span class="lp-tech-pill">ECDH P-256</span>
         <span class="lp-tech-pill">CRDTs + Vector Clocks</span>

@@ -321,7 +321,7 @@ test.describe('Persistence', () => {
     await expect(page.getByRole('button', { name: 'Get started' })).not.toBeVisible({ timeout: 3000 });
   });
 
-  test('stored seed phrase is valid BIP39', async ({ page }) => {
+  test('stored seed phrase is a valid DecentChat mnemonic', async ({ page }) => {
     await page.goto('/');
     await clearAppState(page);
     await page.reload();

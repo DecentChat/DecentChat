@@ -1,14 +1,27 @@
 import { p256 } from '@noble/curves/nist.js';
 
 /**
- * SeedPhrase — BIP39-style mnemonic seed for deterministic identity recovery
+ * SeedPhrase — DecentChat mnemonic seed for deterministic identity recovery
  *
  * 12 words → 128 bits entropy → deterministic key derivation
  * Same seed always produces the same ECDH + ECDSA key pairs.
  *
+ * NOT BIP39. This is a *DecentChat-specific* mnemonic scheme:
+ *   - It reuses the BIP39 English wordlist for human-friendly words, but
+ *   - the checksum is a homegrown FNV-1a checksum (see checksumSync), NOT the
+ *     BIP39 SHA-256 checksum.
+ * Consequences (intentional, pinned by tests):
+ *   - Genuine BIP39 phrases from hardware wallets are REJECTED here
+ *     (e.g. the all-zero vector "abandon … about" fails the checksum).
+ *   - Phrases minted here are NOT restorable by standard BIP39 tooling.
+ * Do not advertise BIP39 interoperability. If real BIP39 interop is ever
+ * required, that is a breaking change: it alters the checksum word and thus
+ * the entropy roundtrip, which would invalidate every already-derived
+ * peerId/identityId (see DEP-003 vectors).
+ *
  * Flow:
  *   1. Generate 128 bits of entropy
- *   2. Convert to 12 mnemonic words (BIP39 wordlist)
+ *   2. Convert to 12 mnemonic words (BIP39 wordlist + DecentChat checksum)
  *   3. Derive master seed via PBKDF2 (seed phrase + "decent-protocol-seed-v1" salt)
  *   4. Derive ECDH key pair via HKDF (master seed + "ecdh" context)
  *   5. Derive ECDSA key pair via HKDF (master seed + "ecdsa" context)
@@ -16,8 +29,8 @@ import { p256 } from '@noble/curves/nist.js';
  * Security: 128 bits = 2^128 possibilities = heat death of universe to brute force
  */
 
-// BIP39 English wordlist (2048 words)
-// Using a minimal curated list for portability — no external deps
+// BIP39 English wordlist (2048 words) — reused for human-friendly words only.
+// The checksum is DecentChat-specific (FNV-1a), so the overall scheme is NOT BIP39.
 import { WORDLIST } from './wordlist';
 import { HDKeyDerivation } from './HDKeyDerivation';
 import type { HDDerivedKeys } from './HDKeyDerivation';
@@ -361,7 +374,8 @@ export class SeedPhraseManager {
   // === Internal: Mnemonic ↔ Entropy ===
 
   private entropyToMnemonic(entropy: Uint8Array): string {
-    // Add checksum: first 4 bits of SHA-256(entropy)
+    // Add checksum: first 4 bits of the DecentChat FNV-1a checksum.
+    // NOTE: BIP39 uses SHA-256 here; we deliberately do not (see checksumSync).
     const hash = this.checksumSync(entropy);
     const checksumBits = hash[0] >> 4; // First 4 bits
 
@@ -403,7 +417,10 @@ export class SeedPhraseManager {
     return entropy;
   }
 
-  // FNV-1a based checksum (synchronous, for mnemonic checksum only — not security-critical)
+  // DecentChat mnemonic checksum — FNV-1a based, synchronous.
+  // This is NOT the BIP39 checksum (BIP39 uses SHA-256). It exists only to
+  // catch typos in DecentChat-minted phrases; it is not security-critical and
+  // is intentionally incompatible with BIP39 (locked by seed-phrase.test.ts).
   private checksumSync(data: Uint8Array): Uint8Array {
     let hash = 0x811c9dc5;
     for (let i = 0; i < data.length; i++) {

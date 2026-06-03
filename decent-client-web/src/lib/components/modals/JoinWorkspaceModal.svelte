@@ -54,6 +54,9 @@
 
   let invite = $state('');
   let alias = $state('');
+  let peerIdInput = $state('');
+  let needsPeerId = $state(false);
+  let peerIdError = $state('');
   let workspacePreview = $state('');
   let showPreview = $state(false);
   let autofillHint = $state(false);
@@ -111,7 +114,8 @@
   });
 
   function updatePreview() {
-    const parsed = parseInvite(invite.trim());
+    const trimmed = invite.trim();
+    const parsed = parseInvite(trimmed);
     const name = parsed.inviteData?.workspaceName?.trim();
     if (name) {
       workspacePreview = name;
@@ -120,12 +124,22 @@
       workspacePreview = '';
       showPreview = false;
     }
+
+    // Surface a Peer ID field in-modal when the invite parses but is missing
+    // peer info, instead of falling back to window.prompt() (a no-op in
+    // Capacitor/WebView and increasingly blocked in browsers).
+    needsPeerId = !!trimmed && !parsed.error && !parsed.peerId;
+    if (!needsPeerId) peerIdError = '';
   }
 
   function handleInviteInput() {
     autofilled = false;
     autofillHint = false;
     updatePreview();
+  }
+
+  function handlePeerIdInput() {
+    if (peerIdError) peerIdError = '';
   }
 
   async function handleSubmit(e: SubmitEvent) {
@@ -140,14 +154,14 @@
 
     let peerId = parsed.peerId;
     if (!peerId) {
-      const peerInput = prompt('Enter the Peer ID of someone in the workspace:');
-      if (!peerInput) return;
-      peerId = peerInput.trim();
-    }
-
-    if (!peerId) {
-      onToast('Invite link missing peer info — ask the inviter for an updated link', 'error');
-      return;
+      // Invite is missing peer info: require an explicit Peer ID from the
+      // in-modal field (no window.prompt fallback).
+      needsPeerId = true;
+      peerId = peerIdInput.trim();
+      if (!peerId) {
+        peerIdError = 'Enter the Peer ID of someone already in the workspace.';
+        return;
+      }
     }
 
     const wsName = parsed.inviteData?.workspaceName || parsed.code;
@@ -189,6 +203,24 @@
         <div class="form-group">
           <label for="join-workspace-preview">Workspace</label>
           <input id="join-workspace-preview" type="text" value={workspacePreview} readonly class="workspace-preview-pop" />
+        </div>
+      {/if}
+      {#if needsPeerId}
+        <div class="form-group">
+          <label for="join-peer-id">Peer ID</label>
+          <input
+            type="text"
+            id="join-peer-id"
+            name="peerId"
+            class="join-peer-id-input"
+            placeholder="Peer ID of someone already in the workspace"
+            bind:value={peerIdInput}
+            oninput={handlePeerIdInput}
+          />
+          <small class="modal-help">This invite link is missing peer info. Ask someone in the workspace for their Peer ID.</small>
+          {#if peerIdError}
+            <small class="join-peer-id-error" style="color: var(--danger, #e74c3c); margin-top: 4px; display: block;">{peerIdError}</small>
+          {/if}
         </div>
       {/if}
       <div class="form-group">

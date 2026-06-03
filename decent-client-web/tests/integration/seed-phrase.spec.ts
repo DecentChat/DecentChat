@@ -13,13 +13,13 @@ import { test, expect, Page, BrowserContext } from '@playwright/test';
 import { startRelayServer, type RelayServer } from '../mocks/mock-relay-server';
 import { getMockTransportScript } from '../mocks/MockTransport';
 
-// ─── Known-valid BIP39 mnemonic for import tests ─────────────────────────────
-// Validated with SeedPhraseManager.validate() — all 12 words are in the BIP39
-// English wordlist and the checksum passes.
+// ─── Known-valid DecentChat mnemonic for import tests ────────────────────────
+// Validated with SeedPhraseManager.validate() — all 12 words are in the
+// (BIP39) English wordlist and the DecentChat checksum passes. NOT BIP39.
 const VALID_MNEMONIC =
   'elbow excite access tunnel genre chase risk loan raise mesh chaos artwork';
 
-// A phrase with a word not in the BIP39 wordlist
+// A phrase with a word not in the (BIP39) wordlist
 const INVALID_MNEMONIC = 'this is not a valid bip39 seed phrase at all here end';
 
 // ─── Relay server (use mock transport to avoid localhost:9000 dependency) ───

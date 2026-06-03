@@ -43,7 +43,7 @@ decent-protocol/          ← SDK (npm package, zero deps)
   ├── messages/         ← MessageStore (hash chains), OfflineQueue
   ├── workspace/        ← Workspaces, channels, DMs, sync protocol
   ├── crdt/             ← VectorClock, MessageCRDT (G-Set), Negentropy
-  ├── identity/         ← Seed phrase (BIP39), safety numbers, multi-device
+  ├── identity/         ← Seed phrase (DecentChat mnemonic, not BIP39), safety numbers, multi-device
   ├── storage/          ← PersistentStore (IndexedDB)
   └── transport/        ← Abstract Transport interface
 
@@ -58,7 +58,7 @@ decent-client-web/        ← Reference Slack-like PWA (142KB JS)
 - **E2E encrypted** — ECDH key exchange + AES-GCM-256
 - **Tamper-proof** — SHA-256 hash chain (immutable message history)
 - **Offline-resilient** — CRDT merge + offline message queue
-- **Seed phrase identity** — 12-word BIP39 mnemonic, deterministic key derivation
+- **Seed phrase identity** — 12-word DecentChat mnemonic (BIP39 wordlist, DecentChat-specific checksum; not BIP39-interoperable), deterministic key derivation
 - **Causal ordering** — Vector clocks, not wall time
 - **Efficient sync** — Negentropy set reconciliation (minimal delta exchange)
 - **Persistent** — IndexedDB survives refresh/restart
@@ -181,7 +181,7 @@ See [specs/deps/](specs/deps/) for the full list and submission process.
 ├── crdt                — G-Set properties, offline merge, 3-peer scenarios
 ├── negentropy          — Set reconciliation, diff, bidirectional sync
 ├── identity            — Export/import, safety numbers, device linking, QR
-├── seed-phrase         — BIP39 mnemonic, deterministic derivation, full flow
+├── seed-phrase         — DecentChat mnemonic (not BIP39), deterministic derivation, full flow
 ├── persistence         — IndexedDB, offline queue, restart survival
 └── security            — Encryption edge cases, ban persistence, clock skew
 ```

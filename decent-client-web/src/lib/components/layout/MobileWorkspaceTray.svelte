@@ -24,9 +24,20 @@
 
   let isInDMs = $derived(activeWorkspaceId === null);
   let showAddMenu = $state(false);
+  let addBtnEl = $state<HTMLElement | undefined>(undefined);
+  let menuPos = $state({ bottom: 0, right: 0 });
 
   function handleAddClick() {
     if (onJoinWorkspace) {
+      if (!showAddMenu && addBtnEl) {
+        // Anchor the popover with fixed positioning so it escapes the tray's
+        // horizontal-scroll overflow clip (otherwise it renders clipped/hidden).
+        const rect = addBtnEl.getBoundingClientRect();
+        menuPos = {
+          bottom: window.innerHeight - rect.top + 8,
+          right: window.innerWidth - rect.right,
+        };
+      }
       showAddMenu = !showAddMenu;
     } else {
       onAddWorkspace();
@@ -83,12 +94,13 @@
       type="button"
       class="mobile-workspace-chip mobile-workspace-add"
       data-testid="mobile-workspace-add"
+      bind:this={addBtnEl}
       onclick={handleAddClick}
     >
       +
     </button>
     {#if showAddMenu}
-      <div class="mobile-add-menu" role="menu">
+      <div class="mobile-add-menu" role="menu" style="bottom: {menuPos.bottom}px; right: {menuPos.right}px;">
         <button class="mobile-add-menu-item" role="menuitem" onclick={handleCreate}>
           + Create workspace
         </button>
@@ -111,9 +123,7 @@
     z-index: 999;
   }
   .mobile-add-menu {
-    position: absolute;
-    bottom: calc(100% + 8px);
-    right: 0;
+    position: fixed;
     background: var(--bg-secondary, #2b2d31);
     border: 1px solid var(--border-color, #3f4147);
     border-radius: 6px;

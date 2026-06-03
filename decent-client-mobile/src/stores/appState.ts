@@ -68,6 +68,19 @@ export const channels = derived<[typeof workspaces, typeof activeWorkspaceId], C
 export const messages = writable<Record<string, PlaintextMessage[]>>({});
 export const typingByChannel = writable<Record<string, string[]>>({});
 
+/**
+ * Surfaced when a provisional workspace join is rolled back (e.g. nobody was
+ * online to sync from within the validation timeout). The UI reads this to show
+ * a retryable error instead of silently dropping the join (JOIN-MOB-FALSE-SUCCESS).
+ * Cleared back to null once acknowledged.
+ */
+export interface JoinError {
+  workspaceName: string;
+  message: string;
+  retryable: boolean;
+}
+export const joinError = writable<JoinError | null>(null);
+
 export function setTypingForChannel(channelId: string, peerIds: string[]): void {
   typingByChannel.update((current) => ({
     ...current,
