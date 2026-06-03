@@ -10,7 +10,7 @@
  *               → returns false in production
  *
  * This test uses the EXACT same APIs the production code uses:
- *   - SeedPhraseManager.deriveAll() → ECDSA keypair
+ *   - SeedPhraseManager.deriveDeviceKeys(seed, 0) → device ECDSA keypair (HD path)
  *   - CryptoManager.exportPublicKey() → base64 JWK
  *   - CryptoManager.importSigningPublicKey() → re-import as ECDSA
  *   - PeerAuth.respondToChallenge() / PeerAuth.verifyResponse()
@@ -27,7 +27,7 @@ describe('peer-auth signature round-trip with seed-derived ECDSA keys', () => {
     const cm = new CryptoManager();
     const seedMgr = new SeedPhraseManager();
     const { mnemonic } = seedMgr.generate();
-    const { peerId: bridgePeerId, keys: { ecdsaKeyPair } } = await seedMgr.deriveAll(mnemonic);
+    const { peerId: bridgePeerId, deviceKeys: { ecdsaKeyPair } } = await seedMgr.deriveDeviceKeys(mnemonic, 0);
 
     // Bridge side: export the signing public key the way createHandshake() does
     const exportedSigningPubB64 = await cm.exportPublicKey(ecdsaKeyPair.publicKey);

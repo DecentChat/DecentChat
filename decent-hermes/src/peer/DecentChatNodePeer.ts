@@ -405,10 +405,16 @@ export class DecentChatNodePeer {
     }
 
     await runDecentChatNodePeerStartupLocked(async () => {
-      // Use deriveAll() to get both peer ID and key material in a single
-      // PBKDF2 pass (100 000 iterations). Previously deriveKeys() +
-      // derivePeerId() ran PBKDF2 twice, wasting ~2 s of CPU per account.
-      const { peerId, keys: { ecdhKeyPair, ecdsaKeyPair } } = await seedMgr.deriveAll(seedPhrase);
+      // PROTO-CRYPTO-01 reconciliation: derive the canonical HD device identity
+      // (device index 0) so the SAME seed yields the SAME peerId + keys on Hermes
+      // as in the web (main.ts) and mobile (MobileController) clients — both of
+      // which use deriveDeviceKeys(seed, 0).deviceKeys for ecdh (encryption) and
+      // ecdsa (signing). Previously Hermes used the legacy deriveAll() path, which
+      // produced a DIFFERENT peerId for the same seed (a cross-client identity
+      // split). NOTE: an already-deployed agent's peerId changes on next start.
+      const { peerId, deviceKeys } = await seedMgr.deriveDeviceKeys(seedPhrase, 0);
+      const ecdhKeyPair = deviceKeys.ecdhKeyPair;
+      const ecdsaKeyPair = deviceKeys.ecdsaKeyPair;
       this.myPeerId = peerId;
 
       this.cryptoManager.setKeyPair(ecdhKeyPair);

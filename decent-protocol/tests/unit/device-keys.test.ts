@@ -108,20 +108,21 @@ describe('Device Key Derivation', () => {
   //
   //   * LEGACY path  - deriveKeys()/derivePeerId()/deriveAll():
   //       mnemonic -> PBKDF2(mnemonic) -> HKDF("mesh-ecdh-key-v1") -> ECDH key.
-  //       Used by decent-hermes (DecentChatNodePeer.deriveAll).
+  //       No longer any client's identity — retained for backward-compat / reading
+  //       legacy data only. (decent-hermes was reconciled onto the HD path below.)
   //   * HD path      - deriveDeviceKeys()/deriveDevicePeerId()/deriveIdentityId():
   //       mnemonic -> entropy -> PBKDF2(entropy) -> HMAC-SHA512 tree -> ECDH key.
-  //       Used by decent-client-web and decent-client-mobile.
+  //       Used by decent-client-web, decent-client-mobile, AND decent-hermes.
   //
   // This block PINS canonical peerId/identityId for a fixed seed across BOTH
-  // systems so neither can silently change, and it makes the current
-  // legacy<->HD divergence explicit and intentional rather than green-washed.
+  // systems so neither can silently change.
   //
   // CANONICAL DECISION (Cluster A): the HD path (deriveDeviceKeys) is canonical,
-  // because both user-facing clients (web + mobile) use it. Reconciling the
-  // Hermes legacy path onto the HD path is tracked in Cluster B; until then,
-  // the divergence below is asserted as a KNOWN, pinned defect so any change to
-  // either path trips this test.
+  // because all clients use it. RECONCILED (PROTO-CRYPTO-01): decent-hermes now
+  // derives its identity via deriveDeviceKeys(seed, 0) too (see DecentChatNodePeer),
+  // so the same seed yields the same peerId/keys everywhere. The LEGACY values
+  // below are pinned only as a regression guard on the still-exported legacy
+  // functions — they are no longer any client's identity.
   describe('cross-path derivation invariant (fixed seed)', () => {
     // Fixed seed - also a DEP-003 peerId vector in seed-phrase.test.ts.
     const SEED =
