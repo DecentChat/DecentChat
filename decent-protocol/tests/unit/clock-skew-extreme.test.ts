@@ -8,7 +8,7 @@
  * graceful degradation.
  */
 
-import { describe, test, expect, beforeEach } from 'bun:test';
+import { describe, test, expect, beforeEach, afterEach, setSystemTime } from 'bun:test';
 import { ClockSync } from '../../src/time/ClockSync';
 import { MessageCRDT } from '../../src/crdt/MessageCRDT';
 import type { PeerClockInfo, TimeSyncResponse } from '../../src/time/ClockSync';
@@ -40,8 +40,19 @@ function simulateSync(
 describe('Clock Skew — Extreme time differences', () => {
   let sync: ClockSync;
 
+  // Freeze wall-clock with Bun fake timers so the test body and the code under
+  // test sample the *same* Date.now(). Previously these tests sampled Date.now()
+  // twice (once to build the input, once in the assertion) and relied on a 200ms
+  // tolerance to paper over the drift — a real flake source under CI scheduling.
+  const FIXED_NOW = Date.UTC(2026, 0, 1, 12, 0, 0); // deterministic fixed epoch
+
   beforeEach(() => {
+    setSystemTime(new Date(FIXED_NOW));
     sync = new ClockSync(5);
+  });
+
+  afterEach(() => {
+    setSystemTime(); // restore the real system clock
   });
 
   test('detects 2-hour clock skew', () => {
