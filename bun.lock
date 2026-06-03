@@ -95,7 +95,7 @@
     },
     "decent-hermes": {
       "name": "@decentchat/hermes-bridge",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "bin": {
         "decent-hermes-bridge": "dist/bridge.js",
       },
