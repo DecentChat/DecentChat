@@ -1309,7 +1309,7 @@ if (typeof __APP_VERSION__ !== 'undefined' && __PWA_ENABLED__ && !import.meta.en
           navigator.serviceWorker.getRegistration().then(reg => reg?.update());
         }
       },
-    });
+    }, typeof __COMMIT_HASH__ !== 'undefined' ? __COMMIT_HASH__ : undefined);
     updater.start();
   }).catch((error) => {
     if (isChunkLoadError(error)) {

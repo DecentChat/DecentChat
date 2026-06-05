@@ -85,12 +85,14 @@ import {
   hasInviteReachedMaxUses,
   buildNegentropyStateSet,
   buildRequestedSyncMessages,
+  accumulateChannelSyncResults,
   buildMessageDeliverySummary,
   buildMessageReceiptInfo,
   parseInviteSignalingServer,
   resolveNegentropyDiff,
   buildWorkspaceStateFingerprint,
   buildWorkspaceStateSnapshotForFingerprint,
+  type ChannelSyncOutcome,
   type MessageDeliveryCustodyRecipientState,
   type MessageDeliveryReceiptInfo,
   type MessageDeliverySummary,
@@ -1704,10 +1706,26 @@ export class ChatController {
           if (msg) {
             (msg as any).streaming = false;
             await this.persistMessage(msg);
+
+            // Ack the streamed message back to the SENDING peer (e.g. the Hermes
+            // bridge) so it can confirm delivery and stop re-streaming. We only ack
+            // when the message actually exists locally — if stream frames were lost
+            // and stream-done finds nothing, we deliberately skip the ack so the
+            // bridge re-streams. Re-streamed duplicates land here again with the
+            // message already finalized and are re-acked, which lets the bridge
+            // clear any leftover pending state.
+            this.transport.send(peerId, { type: 'ack', messageId, channelId: msg.channelId });
           }
 
           if (msg?.threadId) {
             this.ui?.updateThreadIndicator?.(msg.threadId, msg.channelId);
+            // Re-render an open thread panel. The first-delta path only renders
+            // when the message was unknown; a re-streamed or sync-imported
+            // message takes the `existing` branch and would otherwise finalize
+            // without ever appearing in the open thread.
+            if (this.state.threadOpen && this.state.activeThreadId === msg.threadId) {
+              this.ui?.renderThreadMessages?.();
+            }
           }
 
           // Record thread/mention activity for streamed messages (same as normal inbound)
@@ -10742,27 +10760,29 @@ export class ChatController {
     const ws = this.workspaceManager.getWorkspace(wsId);
     if (!ws) return;
 
-    const messageIdsByChannel: Record<string, string[]> = {};
-    const pushMessages: any[] = [];
+    // Reconcile each channel independently. One channel's query timeout/rejection
+    // must NOT abort the loop — otherwise a single stuck channel blocks the
+    // fetch-request (and proactive push) for every other channel in the workspace.
+    const outcomes: ChannelSyncOutcome[] = [];
     for (const ch of ws.channels) {
-      const localMessages = this.messageStore.getMessages(ch.id);
-      const localItems = buildNegentropyStateSet(localMessages);
-      const negentropy = new Negentropy();
-      await negentropy.build(localItems);
+      try {
+        const localMessages = this.messageStore.getMessages(ch.id);
+        const localItems = buildNegentropyStateSet(localMessages);
+        const negentropy = new Negentropy();
+        await negentropy.build(localItems);
 
-      const result = await negentropy.reconcile(
-        async (query: NegentropyQuery) => this.sendNegentropyQuery(peerId, wsId, ch.id, query),
-      );
-      const { missingIds, excessMessages } = resolveNegentropyDiff(localMessages, result);
-      if (missingIds.length > 0) {
-        messageIdsByChannel[ch.id] = missingIds;
-      }
-
-      // Push messages that remote is missing
-      if (excessMessages.length > 0) {
-        pushMessages.push(...excessMessages);
+        const result = await negentropy.reconcile(
+          async (query: NegentropyQuery) => this.sendNegentropyQuery(peerId, wsId, ch.id, query),
+        );
+        const { missingIds, excessMessages } = resolveNegentropyDiff(localMessages, result);
+        outcomes.push({ channelId: ch.id, missingIds, excessMessages });
+      } catch (error) {
+        console.warn(`[Sync] Negentropy reconcile failed for channel ${ch.id}:`, error);
+        outcomes.push({ channelId: ch.id, error });
       }
     }
+
+    const { messageIdsByChannel, pushMessages } = accumulateChannelSyncResults(outcomes);
 
     if (Object.keys(messageIdsByChannel).length > 0) {
       this.sendControlWithRetry(peerId, {
@@ -11079,6 +11099,18 @@ export class ChatController {
 
       if (touchedActiveChannel) {
         this.ui?.renderMessages();
+      }
+
+      // Sync-imported thread replies never went through the live-stream
+      // render path — refresh an open thread panel if any imported message
+      // belongs to it, otherwise the reply silently lands in the store and
+      // the user stares at a thread that "never got an answer".
+      const syncedIntoOpenThread = this.state.threadOpen && this.state.activeThreadId
+        ? toInsert.find((msg) => msg.threadId === this.state.activeThreadId)
+        : undefined;
+      if (syncedIntoOpenThread) {
+        this.ui?.renderThreadMessages?.();
+        this.ui?.updateThreadIndicator?.(syncedIntoOpenThread.threadId, syncedIntoOpenThread.channelId);
       }
 
       // Record activity for synced thread replies + mentions (batch)

@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  accumulateChannelSyncResults,
   buildNegentropyStateSet,
   buildRequestedSyncMessages,
   resolveNegentropyDiff,
+  type ChannelSyncOutcome,
 } from '../src/crdt/NegentropySync';
 
 describe('buildNegentropyStateSet', () => {
@@ -75,5 +77,73 @@ describe('buildRequestedSyncMessages', () => {
 
     expect(result.map((entry) => entry.id)).toEqual(['m-1', 'm-3']);
     expect(result.map((entry) => entry.type)).toEqual(['file', 'text']);
+  });
+});
+
+describe('accumulateChannelSyncResults', () => {
+  const wireMsg = (id: string) => ({
+    id,
+    channelId: 'ch',
+    senderId: 'peer',
+    content: id,
+    timestamp: 0,
+    type: 'text' as const,
+    threadId: undefined,
+    prevHash: '',
+    vectorClock: undefined,
+  });
+
+  test('aggregates missing ids and push messages across channels', () => {
+    const outcomes: ChannelSyncOutcome[] = [
+      { channelId: 'ch-1', missingIds: ['m-1', 'm-2'], excessMessages: [wireMsg('e-1')] },
+      { channelId: 'ch-2', missingIds: [], excessMessages: [] },
+      { channelId: 'ch-3', missingIds: ['m-9'], excessMessages: [wireMsg('e-2'), wireMsg('e-3')] },
+    ];
+
+    const result = accumulateChannelSyncResults(outcomes);
+
+    expect(result.messageIdsByChannel).toEqual({ 'ch-1': ['m-1', 'm-2'], 'ch-3': ['m-9'] });
+    expect(result.pushMessages.map((m) => m.id)).toEqual(['e-1', 'e-2', 'e-3']);
+    expect(result.failures).toEqual([]);
+  });
+
+  test('isolates a failed channel without dropping successful channels', () => {
+    const boom = new Error('Negentropy query timeout for abc');
+    const outcomes: ChannelSyncOutcome[] = [
+      { channelId: 'ch-ok', missingIds: ['m-1'], excessMessages: [wireMsg('e-1')] },
+      { channelId: 'ch-timeout', error: boom },
+      { channelId: 'ch-ok-2', missingIds: ['m-2'] },
+    ];
+
+    const result = accumulateChannelSyncResults(outcomes);
+
+    // The timed-out channel is skipped entirely...
+    expect(result.messageIdsByChannel).toEqual({ 'ch-ok': ['m-1'], 'ch-ok-2': ['m-2'] });
+    // ...but the channels that succeeded still produce fetch + push payloads.
+    expect(result.pushMessages.map((m) => m.id)).toEqual(['e-1']);
+    expect(result.failures).toEqual([{ channelId: 'ch-timeout', error: boom }]);
+  });
+
+  test('reports a failure even when every channel fails (no partial fetch sent)', () => {
+    const outcomes: ChannelSyncOutcome[] = [
+      { channelId: 'ch-a', error: new Error('rejected') },
+      { channelId: 'ch-b', error: new Error('timeout') },
+    ];
+
+    const result = accumulateChannelSyncResults(outcomes);
+
+    expect(result.messageIdsByChannel).toEqual({});
+    expect(result.pushMessages).toEqual([]);
+    expect(result.failures.map((f) => f.channelId)).toEqual(['ch-a', 'ch-b']);
+  });
+
+  test('normalizes blank / non-string missing ids before mapping', () => {
+    const outcomes: ChannelSyncOutcome[] = [
+      { channelId: 'ch-1', missingIds: ['m-1', '', '  ', 'm-2'] as unknown as string[] },
+    ];
+
+    const result = accumulateChannelSyncResults(outcomes);
+
+    expect(result.messageIdsByChannel).toEqual({ 'ch-1': ['m-1', 'm-2'] });
   });
 });

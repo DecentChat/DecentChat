@@ -119,3 +119,53 @@ export function buildRequestedSyncMessages(
   matches.sort((a, b) => asTimestamp(a.timestamp) - asTimestamp(b.timestamp));
   return matches.map((message) => toSyncWireMessage(message));
 }
+
+/** Outcome of reconciling a single channel during a Negentropy sync pass. */
+export interface ChannelSyncOutcome {
+  channelId: string;
+  /** Ids the remote peer should send us. */
+  missingIds?: readonly string[];
+  /** Messages the remote peer is missing and we should proactively push. */
+  excessMessages?: readonly SyncWireMessage[];
+  /** Set when this channel's reconcile timed out / rejected. */
+  error?: unknown;
+}
+
+export interface AccumulatedChannelSync {
+  /** Per-channel ids to fetch — only channels with at least one missing id. */
+  messageIdsByChannel: Record<string, string[]>;
+  /** Flat list of messages to proactively push to the remote. */
+  pushMessages: SyncWireMessage[];
+  /** Channels whose reconcile failed, for logging / fallback decisions. */
+  failures: { channelId: string; error: unknown }[];
+}
+
+/**
+ * Combine per-channel reconcile outcomes into the aggregate fetch-request +
+ * proactive-push payloads. Channels that failed (timeout/rejection) are skipped
+ * and surfaced via `failures` so a single bad channel cannot abort delivery for
+ * the channels that succeeded.
+ */
+export function accumulateChannelSyncResults(
+  outcomes: readonly ChannelSyncOutcome[],
+): AccumulatedChannelSync {
+  const messageIdsByChannel: Record<string, string[]> = {};
+  const pushMessages: SyncWireMessage[] = [];
+  const failures: { channelId: string; error: unknown }[] = [];
+
+  for (const outcome of outcomes) {
+    if (outcome.error !== undefined) {
+      failures.push({ channelId: outcome.channelId, error: outcome.error });
+      continue;
+    }
+    const missingIds = normalizeIdList(outcome.missingIds);
+    if (missingIds.length > 0) {
+      messageIdsByChannel[outcome.channelId] = missingIds;
+    }
+    if (outcome.excessMessages && outcome.excessMessages.length > 0) {
+      pushMessages.push(...outcome.excessMessages);
+    }
+  }
+
+  return { messageIdsByChannel, pushMessages, failures };
+}

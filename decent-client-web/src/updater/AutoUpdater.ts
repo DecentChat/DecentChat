@@ -1,16 +1,16 @@
 /**
  * AutoUpdater — Hot reload in dev, git pull in production
- * 
+ *
  * Development mode (Vite):
  *   - Vite HMR handles everything automatically
  *   - This class is mostly a no-op in dev
- * 
+ *
  * Production mode (built PWA):
  *   - Checks for updates via version.json endpoint
  *   - Uses Service Worker to cache and update
  *   - Shows "Update available" toast
  *   - User clicks → reload with new version
- * 
+ *
  * Self-hosted / git mode:
  *   - Checks git remote for new commits
  *   - Pulls + rebuilds automatically
@@ -38,11 +38,13 @@ export interface AutoUpdaterConfig {
 export class AutoUpdater {
   private config: Required<AutoUpdaterConfig>;
   private currentVersion: string;
+  private currentCommit: string | undefined;
   private checkInterval: any = null;
   private updateAvailable = false;
 
-  constructor(currentVersion: string, config: AutoUpdaterConfig = {}) {
+  constructor(currentVersion: string, config: AutoUpdaterConfig = {}, currentCommit?: string) {
     this.currentVersion = currentVersion;
+    this.currentCommit = currentCommit;
     this.config = {
       checkIntervalMs: config.checkIntervalMs ?? 5 * 60 * 1000,
       versionUrl: config.versionUrl ?? '/version.json',
@@ -82,7 +84,14 @@ export class AutoUpdater {
       if (!response.ok) return null;
       const info: UpdateInfo = await response.json();
 
-      if (info.version !== this.currentVersion) {
+      // The semantic version rarely changes between deploys (it sat at 0.1.0
+      // across months of releases), which made this comparison dead code and
+      // left service workers stuck in `waiting` forever. The commit hash
+      // changes on every deploy — compare it too.
+      const commitChanged = Boolean(
+        this.currentCommit && info.commitHash && info.commitHash !== this.currentCommit,
+      );
+      if (info.version !== this.currentVersion || commitChanged) {
         this.updateAvailable = true;
         this.config.onUpdateAvailable(info);
 
