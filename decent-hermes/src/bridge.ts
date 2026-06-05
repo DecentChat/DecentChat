@@ -46,6 +46,10 @@ const ALIAS = getArg('alias', process.env.DECENTCHAT_ALIAS ?? 'Hermes Agent');
 const SIGNALING = getArg('signaling-server', process.env.DECENTCHAT_SIGNALING_SERVER ?? 'https://0.peerjs.com/');
 const INVITES_RAW = getArg('invites', process.env.DECENTCHAT_INVITES ?? '');
 const INVITES = INVITES_RAW ? INVITES_RAW.split(',').map(s => s.trim()).filter(Boolean) : [];
+// Minutes a channel keeps forwarding non-mention posts after the bot's last
+// exchange there (sliding window; 0 = mention/thread only).
+const CONVERSATION_WINDOW_RAW = getArg('conversation-window-minutes', process.env.DECENTCHAT_CONVERSATION_WINDOW_MINUTES ?? '10');
+const CONVERSATION_WINDOW_MINUTES = Number.isFinite(parseFloat(CONVERSATION_WINDOW_RAW)) ? parseFloat(CONVERSATION_WINDOW_RAW) : 10;
 
 // STT/TTS (voice)
 const HUDDLE_ENABLED = !hasFlag('no-huddle');
@@ -68,6 +72,7 @@ export async function main(): Promise<void> {
     ...(DATA_DIR ? { dataDir: DATA_DIR } : {}),
     alias: ALIAS,
     invites: INVITES,
+    conversationWindowMinutes: CONVERSATION_WINDOW_MINUTES,
     huddleEnabled: HUDDLE_ENABLED,
     huddleAutoJoin: HUDDLE_AUTO_JOIN,
     ...(STT_ENGINE ? { sttEngine: STT_ENGINE } : {}),

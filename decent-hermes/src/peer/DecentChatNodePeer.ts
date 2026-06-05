@@ -123,6 +123,26 @@ type MediaResponse = {
 
 type AssistantModelMeta = AssistantMessageMetadata;
 
+type StreamDeliveryRecipientState = {
+  acked: boolean;
+  /** Completed full-message transmissions (initial stream counts as 1). */
+  attempts: number;
+  lastAttemptAt: number;
+};
+
+type PendingStreamDelivery = {
+  messageId: string;
+  channelId: string;
+  workspaceId: string;
+  content: string;
+  threadId?: string;
+  replyToId?: string;
+  modelMeta?: AssistantModelMeta;
+  isDirect?: boolean;
+  createdAt: number;
+  recipients: Record<string, StreamDeliveryRecipientState>;
+};
+
 function buildMessageMetadata(model?: AssistantModelMeta): MessageMetadata | undefined {
   if (!model) return undefined;
   const hasAssistantModel = Boolean(model.modelId || model.modelName || model.modelAlias || model.modelLabel);
@@ -243,48 +263,43 @@ export class DecentChatNodePeer {
   private readonly peerMaintenanceRetryAtByPeer = new Map<string, number>();
   private readonly peerMaintenanceAttemptsByPeer = new Map<string, number>();
   private readonly throttledTransportErrors = new Map<string, { windowStart: number; suppressed: number }>();
-  /**
-   * Persistent de-dupe for "sync import failed" warnings. Keyed by
-   * `${peerId}:${channelId}`. Value = timestamp of last emission. A
-   * sync-partner who cannot send us a clean chain (e.g. legacy workspace
-   * with `prevHash: undefined` messages) will resend the SAME unverifiable
-   * batch on every sync cycle — that used to emit one warn per
-   * channel per sync-response, which piled up into hundreds of spurious
-   * lines per minute. This map collapses those to once per peer/channel
-   * per 10 minutes.
-   */
-  private readonly syncImportFailLastLogAt = new Map<string, number>();
-  private static readonly SYNC_IMPORT_FAIL_LOG_INTERVAL_MS = 10 * 60_000;
-  /**
-   * Message IDs that we surfaced to the agent despite an import-verification
-   * failure. Keeps us from re-delivering the same message on every sync
-   * cycle (which would cause the agent to reply to the same user input
-   * over and over). Persisted to the FileStore so it survives bridge
-   * restarts — otherwise every restart would re-surface every in-window
-   * legacy message.
-   */
-  private unverifiedSurfacedIds = new Set<string>();
-  private static readonly UNVERIFIED_SURFACED_MAX = 5_000;
-  private static readonly UNVERIFIED_SURFACED_STORE_KEY = 'unverified-surfaced-msg-ids';
-  /**
-   * Per-channel high-water timestamp for "unverified messages that we've
-   * already decided not to surface". Seeded on the bridge's FIRST
-   * encounter with a failing channel (max ts of that first batch), then
-   * updated every time we surface a newer unverified message. Persisted
-   * so that on restart we don't re-surface everything we already saw.
-   *
-   * This matters because without a seed, a fresh bridge start with an
-   * empty `unverifiedSurfacedIds` set would happily re-surface every
-   * legacy message in a broken channel as if they were fresh user input,
-   * burning tens of agent turns replying to years-old context.
-   */
-  private unverifiedSurfacedTsByChannel = new Map<string, number>();
-  private static readonly UNVERIFIED_SURFACED_TS_STORE_KEY = 'unverified-surfaced-ts-by-channel';
+  // NOTE: the "unverified surfaced" dedupe machinery and the sync-import
+  // failure-log suppression that used to live here were removed together
+  // with cross-store hash-chain verification on sync import — synced
+  // messages now persist via bulkAdd (id-dedupe), so there is no
+  // import-failure path left to suppress or surface around.
   private readonly _gossipSeen = new Map<string, number>();
   private _gossipCleanupInterval: ReturnType<typeof setInterval> | null = null;
   private readonly mediaChunkTimeout = 30000;
   private manifestPersistTimer: ReturnType<typeof setTimeout> | null = null;
   public botHuddle: BotHuddleManager | null = null;
+
+  /**
+   * Streamed-reply delivery tracking. The streaming path (stream-start/
+   * delta/done) is plaintext fire-and-forget: transport.send() returns
+   * `false` on a flapping data channel and historically every caller
+   * ignored it — replies persisted locally but never reached the peer
+   * (the "Xena replies once then goes silent" bug). We now record per-frame
+   * failures during the stream, register every persisted reply here, and
+   * re-stream (same messageId — receivers dedupe by id) until the receiver
+   * acks, with backoff, on reconnect, and across bridge restarts.
+   */
+  private streamFrameFailures = new Map<string, Set<string>>();
+  private pendingStreamDeliveries = new Map<string, PendingStreamDelivery>();
+  private static readonly PENDING_STREAM_STORE_KEY = 'pending-stream-deliveries';
+  private static readonly STREAM_FRAME_FAILURES_MAX = 500;
+  private static readonly STREAM_REDELIVERY_BACKOFF_MS = [5_000, 15_000, 60_000, 300_000, 900_000];
+  /** Cap on SUCCESSFUL full re-streams per recipient. Failed sends (transport
+   *  returned false) do NOT consume budget — otherwise a flapping channel,
+   *  the exact failure mode this layer exists to fix, would burn the budget
+   *  on reconnect storms and permanently strand the message. */
+  private static readonly STREAM_REDELIVERY_MAX_ATTEMPTS = 6;
+  private static readonly STREAM_DELIVERY_TTL_MS = 24 * 60 * 60 * 1000;
+  /** Reconnect redelivery debounce — a handshake storm must not re-stream
+   *  the same message multiple times within a few seconds. */
+  private static readonly STREAM_RECONNECT_DEBOUNCE_MS = 5_000;
+  /** Hard cap on tracked deliveries; oldest evicted beyond this. */
+  private static readonly STREAM_DELIVERIES_MAX = 200;
 
   constructor(opts: DecentChatNodePeerOptions) {
     this.opts = opts;
@@ -439,35 +454,9 @@ export class DecentChatNodePeer {
       this.restoreMessages();
       this.restoreManifestState();
       this.restoreCustodianInbox();
-      // Restore the "ever-surfaced unverified message ids" dedupe set and
-      // the per-channel high-water timestamp so a bridge restart doesn't
-      // cause us to re-deliver every legacy message to the agent.
-      try {
-        const persistedIds = this.store.get<string[]>(
-          DecentChatNodePeer.UNVERIFIED_SURFACED_STORE_KEY,
-          [],
-        );
-        if (Array.isArray(persistedIds)) {
-          this.unverifiedSurfacedIds = new Set<string>(persistedIds);
-        }
-      } catch (err) {
-        this.opts.log?.warn?.(
-          `[decentchat-peer] failed to restore unverified-surfaced-msg-ids: ${String(err)}`,
-        );
-      }
-      try {
-        const persistedTs = this.store.get<Record<string, number>>(
-          DecentChatNodePeer.UNVERIFIED_SURFACED_TS_STORE_KEY,
-          {},
-        );
-        if (persistedTs && typeof persistedTs === 'object') {
-          this.unverifiedSurfacedTsByChannel = new Map(Object.entries(persistedTs));
-        }
-      } catch (err) {
-        this.opts.log?.warn?.(
-          `[decentchat-peer] failed to restore unverified-surfaced-ts-by-channel: ${String(err)}`,
-        );
-      }
+      // Restore unacked streamed replies so a bridge restart doesn't strand
+      // them — they re-stream on reconnect/maintenance until acked.
+      this.loadPendingStreamDeliveries();
 
       const configServer = this.opts.account.signalingServer ?? 'https://0.peerjs.com/';
       const allServers: string[] = [configServer];
@@ -651,8 +640,11 @@ export class DecentChatNodePeer {
     }
   }
 
-  /** Persist a message to the local store (FileStore) without sending over WebRTC.
-   *  Used after streaming completes so the bot has the message for Negentropy sync. */
+  /** Persist a message to the local store (FileStore) without re-sending the
+   *  stream frames. Used after streaming completes so the bot has the message
+   *  for Negentropy sync — and, since the streaming path is fire-and-forget,
+   *  this is also where the message enters delivery tracking so it is
+   *  re-streamed until every recipient acks it. */
   async persistMessageLocally(
     channelId: string,
     workspaceId: string,
@@ -661,6 +653,7 @@ export class DecentChatNodePeer {
     replyToId?: string,
     messageId?: string,
     model?: AssistantModelMeta,
+    recipientPeerIds?: string[],
   ): Promise<void> {
     if (!content.trim()) return;
     const msg = await this.messageStore.createMessage(channelId, this.myPeerId, content.trim(), 'text', threadId);
@@ -672,6 +665,243 @@ export class DecentChatNodePeer {
     if (added.success) {
       this.persistMessagesForChannel(channelId);
       this.opts.log?.info?.(`[decentchat-peer] persisted message locally: ${msg.id.slice(0, 8)} (${content.length} chars)`);
+      this.registerStreamDelivery({
+        messageId: msg.id,
+        channelId,
+        workspaceId,
+        content: content.trim(),
+        threadId,
+        replyToId,
+        modelMeta: model,
+        isDirect: workspaceId === 'direct',
+        recipientPeerIds,
+      });
+    }
+  }
+
+  // ===========================================================================
+  // Streamed-reply delivery tracking (see field docs on pendingStreamDeliveries)
+  // ===========================================================================
+
+  private recordStreamFrameFailure(messageId: string, peerId: string): void {
+    let failures = this.streamFrameFailures.get(messageId);
+    if (!failures) {
+      failures = new Set<string>();
+      this.streamFrameFailures.set(messageId, failures);
+    }
+    failures.add(peerId);
+    // Bound growth: entries are normally consumed by registerStreamDelivery;
+    // a stream that never finishes shouldn't leak forever.
+    if (this.streamFrameFailures.size > DecentChatNodePeer.STREAM_FRAME_FAILURES_MAX) {
+      const oldest = this.streamFrameFailures.keys().next().value;
+      if (oldest !== undefined) this.streamFrameFailures.delete(oldest);
+    }
+  }
+
+  private registerStreamDelivery(params: {
+    messageId: string;
+    channelId: string;
+    workspaceId: string;
+    content: string;
+    threadId?: string;
+    replyToId?: string;
+    modelMeta?: AssistantModelMeta;
+    isDirect?: boolean;
+    recipientPeerIds?: string[];
+  }): void {
+    const failures = this.streamFrameFailures.get(params.messageId);
+    this.streamFrameFailures.delete(params.messageId);
+
+    const recipientIds = params.recipientPeerIds && params.recipientPeerIds.length > 0
+      ? params.recipientPeerIds
+      : this.getChannelRecipientPeerIds(params.channelId, params.workspaceId);
+    const connected = this.transport?.getConnectedPeers() ?? [];
+    const now = Date.now();
+
+    const recipients: Record<string, StreamDeliveryRecipientState> = {};
+    for (const peerId of recipientIds) {
+      if (!peerId || peerId === this.myPeerId) continue;
+      // A frame failure or a disconnected recipient means the initial stream
+      // did NOT count as a successful transmission — eligible for immediate
+      // redelivery (lastAttemptAt=0 bypasses backoff/debounce).
+      const failed = failures?.has(peerId) || !connected.includes(peerId);
+      recipients[peerId] = { acked: false, attempts: failed ? 0 : 1, lastAttemptAt: failed ? 0 : now };
+    }
+    if (Object.keys(recipients).length === 0) return;
+
+    this.pendingStreamDeliveries.set(params.messageId, {
+      messageId: params.messageId,
+      channelId: params.channelId,
+      workspaceId: params.workspaceId,
+      content: params.content,
+      ...(params.threadId ? { threadId: params.threadId } : {}),
+      ...(params.replyToId ? { replyToId: params.replyToId } : {}),
+      ...(params.modelMeta ? { modelMeta: params.modelMeta } : {}),
+      ...(params.isDirect ? { isDirect: true } : {}),
+      createdAt: now,
+      recipients,
+    });
+    // Bound the map: evict the oldest entries beyond the cap so a workspace
+    // with permanently non-acking members can't grow this without limit.
+    if (this.pendingStreamDeliveries.size > DecentChatNodePeer.STREAM_DELIVERIES_MAX) {
+      const oldest = Array.from(this.pendingStreamDeliveries.values())
+        .sort((a, b) => a.createdAt - b.createdAt);
+      const excess = this.pendingStreamDeliveries.size - DecentChatNodePeer.STREAM_DELIVERIES_MAX;
+      for (let i = 0; i < excess; i += 1) {
+        this.pendingStreamDeliveries.delete(oldest[i].messageId);
+      }
+    }
+    this.persistPendingStreamDeliveries();
+  }
+
+  /** A recipient is settled when it acked OR exhausted its attempt budget.
+   *  Entries where everyone settled are dropped — no 24h pinning on
+   *  workspaces with members that never ack (e.g. stale client builds). */
+  private pruneStreamDeliveryIfSettled(messageId: string): void {
+    const entry = this.pendingStreamDeliveries.get(messageId);
+    if (!entry) return;
+    const allSettled = Object.keys(entry.recipients).every((id) => {
+      const r = entry.recipients[id];
+      return r.acked || r.attempts >= DecentChatNodePeer.STREAM_REDELIVERY_MAX_ATTEMPTS;
+    });
+    if (allSettled) {
+      this.pendingStreamDeliveries.delete(messageId);
+    }
+  }
+
+  private markStreamDeliveryAcked(fromPeerId: string, messageId: string): void {
+    const entry = this.pendingStreamDeliveries.get(messageId);
+    if (!entry) return;
+    const recipient = entry.recipients[fromPeerId];
+    if (!recipient || recipient.acked) return;
+    recipient.acked = true;
+
+    // Reflect confirmed delivery on the stored message (was stuck 'pending'
+    // forever — made the store useless for diagnosing delivery).
+    const stored = this.messageStore.getMessages(entry.channelId).find((m) => m.id === messageId);
+    if (stored && stored.senderId === this.myPeerId && stored.status !== 'read') {
+      (stored as any).status = 'delivered';
+      this.persistMessagesForChannel(entry.channelId);
+    }
+
+    this.pruneStreamDeliveryIfSettled(messageId);
+    this.persistPendingStreamDeliveries();
+  }
+
+  /** Re-send the full message as stream frames (same messageId — receivers
+   *  dedupe/replace by id, so duplicates are invisible). */
+  private streamFullMessageToPeer(entry: PendingStreamDelivery, peerId: string): boolean {
+    if (!this.transport) return false;
+    const start: any = {
+      type: 'stream-start',
+      messageId: entry.messageId,
+      channelId: entry.isDirect ? peerId : entry.channelId,
+      workspaceId: entry.isDirect ? '' : entry.workspaceId,
+      senderId: this.myPeerId,
+      senderName: this.opts.account.alias,
+      isDirect: entry.isDirect === true,
+      ...(!entry.isDirect && entry.threadId ? { threadId: entry.threadId } : {}),
+      ...(!entry.isDirect && entry.replyToId ? { replyToId: entry.replyToId } : {}),
+    };
+    if (entry.modelMeta) start.modelMeta = entry.modelMeta;
+
+    const okStart = this.transport.send(peerId, start);
+    const okDelta = this.transport.send(peerId, { type: 'stream-delta', messageId: entry.messageId, content: entry.content });
+    const okDone = this.transport.send(peerId, { type: 'stream-done', messageId: entry.messageId });
+    return okStart && okDelta && okDone;
+  }
+
+  /** Maintenance-pass redelivery: backoff-gated, capped, connected peers only. */
+  private async redeliverPendingStreams(): Promise<void> {
+    if (!this.transport || this.pendingStreamDeliveries.size === 0) return;
+    const now = Date.now();
+    const connected = this.transport.getConnectedPeers();
+    let mutated = false;
+
+    for (const [messageId, entry] of this.pendingStreamDeliveries) {
+      if (now - entry.createdAt > DecentChatNodePeer.STREAM_DELIVERY_TTL_MS) {
+        this.pendingStreamDeliveries.delete(messageId);
+        mutated = true;
+        continue;
+      }
+      for (const peerId of Object.keys(entry.recipients)) {
+        const recipient = entry.recipients[peerId];
+        if (recipient.acked) continue;
+        if (recipient.attempts >= DecentChatNodePeer.STREAM_REDELIVERY_MAX_ATTEMPTS) continue;
+        if (!connected.includes(peerId)) continue;
+        const backoffIdx = Math.min(recipient.attempts, DecentChatNodePeer.STREAM_REDELIVERY_BACKOFF_MS.length - 1);
+        if (now - recipient.lastAttemptAt < DecentChatNodePeer.STREAM_REDELIVERY_BACKOFF_MS[backoffIdx]) continue;
+
+        const ok = this.streamFullMessageToPeer(entry, peerId);
+        // Only successful transmissions consume budget. A failed send marks
+        // the peer disconnected at the transport layer, so retries naturally
+        // pause until reconnect.
+        if (ok) recipient.attempts += 1;
+        recipient.lastAttemptAt = now;
+        mutated = true;
+        this.opts.log?.info?.(
+          `[decentchat-peer] redelivered stream msgId=${messageId.slice(0, 8)} to ${peerId.slice(0, 8)} ` +
+          `attempt=${recipient.attempts}/${DecentChatNodePeer.STREAM_REDELIVERY_MAX_ATTEMPTS} ok=${ok}`,
+        );
+      }
+      this.pruneStreamDeliveryIfSettled(messageId);
+    }
+    if (mutated) this.persistPendingStreamDeliveries();
+  }
+
+  /** Reconnect redelivery for one peer: bypasses the backoff ladder (the peer
+   *  just came back — that IS the signal to retry) but debounced so handshake
+   *  storms can't re-stream the same message multiple times in seconds. */
+  private async redeliverPendingStreamsToPeer(peerId: string): Promise<void> {
+    if (!this.transport || this.pendingStreamDeliveries.size === 0) return;
+    if (!this.transport.getConnectedPeers().includes(peerId)) return;
+    const now = Date.now();
+    let mutated = false;
+
+    for (const [messageId, entry] of this.pendingStreamDeliveries) {
+      if (now - entry.createdAt > DecentChatNodePeer.STREAM_DELIVERY_TTL_MS) continue; // maintenance evicts
+      const recipient = entry.recipients[peerId];
+      if (!recipient || recipient.acked) continue;
+      if (recipient.attempts >= DecentChatNodePeer.STREAM_REDELIVERY_MAX_ATTEMPTS) continue;
+      if (now - recipient.lastAttemptAt < DecentChatNodePeer.STREAM_RECONNECT_DEBOUNCE_MS) continue;
+
+      const ok = this.streamFullMessageToPeer(entry, peerId);
+      if (ok) recipient.attempts += 1;
+      recipient.lastAttemptAt = now;
+      mutated = true;
+      this.opts.log?.info?.(
+        `[decentchat-peer] redelivered stream msgId=${messageId.slice(0, 8)} to ${peerId.slice(0, 8)} ` +
+        `on reconnect attempt=${recipient.attempts}/${DecentChatNodePeer.STREAM_REDELIVERY_MAX_ATTEMPTS} ok=${ok}`,
+      );
+      this.pruneStreamDeliveryIfSettled(messageId);
+    }
+    if (mutated) this.persistPendingStreamDeliveries();
+  }
+
+  private persistPendingStreamDeliveries(): void {
+    try {
+      this.store.set(
+        DecentChatNodePeer.PENDING_STREAM_STORE_KEY,
+        Array.from(this.pendingStreamDeliveries.values()),
+      );
+    } catch (_) {
+      // Non-fatal: worst case a restart loses redelivery state for in-flight replies.
+    }
+  }
+
+  private loadPendingStreamDeliveries(): void {
+    try {
+      const persisted = this.store.get<PendingStreamDelivery[]>(
+        DecentChatNodePeer.PENDING_STREAM_STORE_KEY,
+        [],
+      );
+      if (!Array.isArray(persisted)) return;
+      for (const entry of persisted) {
+        if (!entry || typeof entry.messageId !== 'string' || !entry.recipients) continue;
+        this.pendingStreamDeliveries.set(entry.messageId, entry);
+      }
+    } catch (err) {
+      this.opts.log?.warn?.(`[decentchat-peer] failed to restore pending stream deliveries: ${String(err)}`);
     }
   }
 
@@ -779,7 +1009,11 @@ export class DecentChatNodePeer {
                   ...(modelMeta.assistant as any).modelLabel ? { modelLabel: (modelMeta.assistant as any).modelLabel } : {},
                 }
               : undefined;
-            this.transport.send(peerId, {
+            // transport.send() reports failure via its return value, NOT by
+            // throwing — a closing data channel returns false. Ignoring these
+            // booleans made the custody fallback below unreachable and
+            // silently dropped replies on flapping connections.
+            const okStart = this.transport.send(peerId, {
               type: 'stream-start',
               messageId: msg.id,
               channelId,
@@ -789,16 +1023,19 @@ export class DecentChatNodePeer {
               ...(replyToId ? { replyToId } : {}),
               ...(streamModelMeta ? { modelMeta: streamModelMeta } : {}),
             });
-            this.transport.send(peerId, {
+            const okDelta = this.transport.send(peerId, {
               type: 'stream-delta',
               messageId: msg.id,
               content: content.trim(),
             });
-            this.transport.send(peerId, {
+            const okDone = this.transport.send(peerId, {
               type: 'stream-done',
               messageId: msg.id,
             });
-            console.log(`[decentchat-peer] stream→${peerId.slice(0,8)} msgId=${msg.id.slice(0,8)} model=${streamModelMeta?.modelLabel || streamModelMeta?.modelId || 'none'}`);
+            if (!okStart || !okDelta || !okDone) {
+              accepted = false;
+            }
+            console.log(`[decentchat-peer] stream→${peerId.slice(0,8)} msgId=${msg.id.slice(0,8)} ok=${accepted} model=${streamModelMeta?.modelLabel || streamModelMeta?.modelId || 'none'}`);
           } catch (streamErr) {
             this.opts.log?.warn?.(`[decentchat-peer] stream push to ${peerId.slice(0,8)} failed: ${String(streamErr)}`);
             accepted = false;
@@ -1263,6 +1500,7 @@ export class DecentChatNodePeer {
     if (this._maintenanceInterval) return;
     this._maintenanceInterval = setInterval(() => {
       void this.runPeerMaintenancePass();
+      void this.redeliverPendingStreams();
     }, 30_000);
   }
 
@@ -1953,49 +2191,6 @@ export class DecentChatNodePeer {
     if (wsId && !ws) return;
     if (ws && !ws.members.some((m: any) => m.peerId === fromPeerId)) return;
 
-    // SEEDING PASS: for any channel we've never observed before, find the
-    // max incoming timestamp and pre-populate the high-water mark WITHOUT
-    // surfacing anything. This is the "suck in the legacy history without
-    // flooding the agent" step.
-    //
-    // We only seed channels that (a) have no existing high-water mark and
-    // (b) have messages in this batch. The actual import/verify happens in
-    // the main loop below; we just need to know the ceiling so we don't
-    // treat historical messages as fresh input on bridge first-start.
-    let seededAnyChannel = false;
-    const channelTimestamps = new Map<string, number>();
-    for (const m of messages) {
-      const cid = typeof m.channelId === 'string' ? m.channelId : null;
-      const ts = typeof m.timestamp === 'number' ? m.timestamp : 0;
-      if (!cid || !ts) continue;
-      const prev = channelTimestamps.get(cid) ?? 0;
-      if (ts > prev) channelTimestamps.set(cid, ts);
-    }
-    for (const [cid, maxTs] of channelTimestamps) {
-      if (!this.unverifiedSurfacedTsByChannel.has(cid)) {
-        // Seed to maxTs - 1 so the single newest message in the batch
-        // still passes the surfacing gate. If the newest happens to be a
-        // legacy message rather than Alex's just-sent one, worst case is
-        // ONE wasted agent turn on first run per broken channel. If it's
-        // actually Alex's new message, we correctly surface it.
-        const seedTs = Math.max(0, maxTs - 1);
-        this.unverifiedSurfacedTsByChannel.set(cid, seedTs);
-        seededAnyChannel = true;
-        this.opts.log?.info?.(
-          `[decentchat-peer] seeded unverified high-water for channel ${cid.slice(0, 8)} = ${seedTs} ` +
-          `(batchMax=${maxTs}, legacy backfill, newest message still eligible to surface)`,
-        );
-      }
-    }
-    if (seededAnyChannel) {
-      try {
-        this.store.set(
-          DecentChatNodePeer.UNVERIFIED_SURFACED_TS_STORE_KEY,
-          Object.fromEntries(this.unverifiedSurfacedTsByChannel),
-        );
-      } catch (_) { /* best-effort */ }
-    }
-
     this.opts.log?.info?.(`[decentchat-peer] message-sync-response from ${fromPeerId.slice(0, 8)}: ${messages.length} messages`);
 
     // Only SURFACE-to-agent messages that arrived after this bridge started.
@@ -2009,16 +2204,6 @@ export class DecentChatNodePeer {
     // ACKs will be sent on the next reconnect / next sync cycle.
     const MAX_ACKS_PER_SYNC_RESPONSE = 5;
     let acksSent = 0;
-
-    // Per-sync-response diagnostic counters. The "sync import failed" warning
-    // fires when hash-chain verification rejects a message — without
-    // throttling this can emit 2+ warnings per second if the peer's CRDT is
-    // full of unverifiable messages (e.g. legacy messages with
-    // `prevHash: undefined`). Log the first failure per channel with full
-    // detail, then suppress subsequent failures and summarize the total at
-    // the end of the sync-response.
-    const importFailedChannels = new Set<string>();
-    let importFailedCount = 0;
 
     for (const m of messages) {
       const channelId = typeof m.channelId === 'string' ? m.channelId : null;
@@ -2040,6 +2225,10 @@ export class DecentChatNodePeer {
       const resolvedWsId = wsId || this.findWorkspaceIdForChannel(channelId);
       if (!resolvedWsId) continue;
 
+      // Defensive cap mirroring protocol MAX_MESSAGE_CHARS (messageLimits.ts) —
+      // bulkAdd does not validate content length.
+      if (content.length > 16_000) continue;
+
       const storedMsg = {
         id,
         channelId,
@@ -2049,141 +2238,30 @@ export class DecentChatNodePeer {
         content,
         timestamp: ts,
         type: m.type || 'text',
+        ...(typeof m.threadId === 'string' && m.threadId ? { threadId: m.threadId } : {}),
+        ...(typeof m.replyToId === 'string' && m.replyToId ? { replyToId: m.replyToId } : {}),
+        ...(typeof m.prevHash === 'string' && m.prevHash ? { prevHash: m.prevHash } : {}),
       };
 
-      // CRITICAL: `importMessages` can return `{success: false}` without throwing
-      // when hash-chain verification fails. Ignoring the return value caused the
-      // original ALE-1117 symptom: messages were silently rejected at import time,
-      // `alreadyStored` was still false on the next sync cycle, and the ACK fired
-      // again — forever. Check the result explicitly.
+      // Cross-store hash-chain verification (importMessages) is structurally
+      // unsound for sync: each peer computes prevHash against ITS OWN receive
+      // order, so two stores that received messages in different orders can
+      // never verify each other's chains. In production this rejected 33/47
+      // of the web client's messages every sync cycle ("Tampered message
+      // history detected ... got undefined") and kept the stores permanently
+      // divergent. The web client gave up on chain-verified sync long ago —
+      // its sync path uses bulkAdd (id-dedupe + timestamp sort). Mirror it.
       //
-      // This also guards against a subtler failure mode: the loop calls
-      // `importMessages(channelId, [...existing, storedMsg])` once per message,
-      // which forces per-message chain verification. If the sync-response is
-      // delivered out of order for the first few messages of a channel (e.g. the
-      // peer's chain rebuilds in mid-batch), early iterations will fail verification
-      // even though the full batch would verify correctly. We can't cheaply fix the
-      // batching here without a larger refactor, but we CAN stop spamming ACKs for
-      // messages we didn't actually store.
-      const importResult = await this.messageStore.importMessages(channelId, [...existing, storedMsg as any]);
-      if (!importResult?.success) {
-        importFailedCount++;
-        const errMsg = importResult?.error ?? 'unknown error';
-        // Structurally unverifiable chains (legacy workspace with
-        // `prevHash: undefined` somewhere) aren't tampering — they're just
-        // unsyncable for hash-chain reasons. For genuine tampering
-        // (mismatched hashes, wrong sender) we still drop the message.
-        const isStructurallyUnverifiable = errMsg.includes('got undefined') ||
-          errMsg.includes('invalid genesis hash');
-
-        // Cross-sync persistent suppression for the warn/info line. The
-        // previous in-function set was local to a single sync-response, so
-        // a peer stuck on an unverifiable legacy workspace would log one
-        // warning per channel per sync-response — hundreds of lines per
-        // minute in steady-state. Now we log at most once per
-        // (peer, channel) per SYNC_IMPORT_FAIL_LOG_INTERVAL_MS and group
-        // ongoing failures into the summary line at the end.
-        const suppressionKey = `${fromPeerId}:${channelId}`;
-        const lastLoggedAt = this.syncImportFailLastLogAt.get(suppressionKey) ?? 0;
-        const now = Date.now();
-        const shouldLog = !importFailedChannels.has(channelId) &&
-          now - lastLoggedAt >= DecentChatNodePeer.SYNC_IMPORT_FAIL_LOG_INTERVAL_MS;
-        importFailedChannels.add(channelId);
-        if (shouldLog) {
-          this.syncImportFailLastLogAt.set(suppressionKey, now);
-          const line =
-            `[decentchat-peer] sync import failed for msg ${id.slice(0, 8)} in channel ${channelId.slice(0, 8)}: ${errMsg} — skipping ACK/persist ` +
-            (isStructurallyUnverifiable
-              ? '(will still surface to agent once — legacy chain) '
-              : '') +
-            `(further failures for this peer/channel suppressed for ${Math.round(DecentChatNodePeer.SYNC_IMPORT_FAIL_LOG_INTERVAL_MS / 60_000)}min)`;
-          if (isStructurallyUnverifiable) {
-            this.opts.log?.info?.(line);
-          } else {
-            this.opts.log?.warn?.(line);
-          }
-        }
-
-        // For genuine tampering, stop here — don't surface to the agent.
-        if (!isStructurallyUnverifiable) {
-          continue;
-        }
-
-        // Structurally unverifiable + id never surfaced + timestamp past
-        // the per-channel high-water ⇒ forward to the agent ONCE so the
-        // user still gets a reply. We can't persist it in MessageStore
-        // (the chain check would reject it forever), so we dedupe locally
-        // on two axes:
-        //   - `unverifiedSurfacedIds` — exact message-id set, for perfect
-        //     idempotency across sync cycles and restarts
-        //   - `unverifiedSurfacedTsByChannel` — per-channel timestamp
-        //     ceiling, seeded from the first observed batch so legacy
-        //     backfills never trigger agent turns on first-start
-        if (this.unverifiedSurfacedIds.has(id)) {
-          continue;
-        }
-        const channelHighWater = this.unverifiedSurfacedTsByChannel.get(channelId) ?? 0;
-        if (ts <= channelHighWater) {
-          continue; // older than or equal to what we've already seeded — not new input
-        }
-        this.unverifiedSurfacedIds.add(id);
-        this.unverifiedSurfacedTsByChannel.set(channelId, ts);
-        // Cap unbounded growth. The bridge lives for days, this set could
-        // balloon if a chain stays broken forever. 5k is ~several weeks
-        // of chatty traffic — plenty.
-        if (this.unverifiedSurfacedIds.size > DecentChatNodePeer.UNVERIFIED_SURFACED_MAX) {
-          const first = this.unverifiedSurfacedIds.values().next().value;
-          if (first !== undefined) this.unverifiedSurfacedIds.delete(first);
-        }
-        // Persist so a bridge restart doesn't re-deliver in-window msgs.
-        try {
-          this.store.set(
-            DecentChatNodePeer.UNVERIFIED_SURFACED_STORE_KEY,
-            Array.from(this.unverifiedSurfacedIds),
-          );
-          this.store.set(
-            DecentChatNodePeer.UNVERIFIED_SURFACED_TS_STORE_KEY,
-            Object.fromEntries(this.unverifiedSurfacedTsByChannel),
-          );
-        } catch (_) {
-          // Non-fatal: worst case a restart re-surfaces this msg id once.
-        }
-        this.opts.log?.info?.(
-          `[decentchat-peer] surfacing unverified msg ${id.slice(0, 8)} to agent ` +
-          `(legacy chain in ${channelId.slice(0, 8)}) — will not persist`,
-        );
-        // ACK the unverified message on a best-effort basis so the sender's
-        // UI moves from "delivered" to "read". Counts against the ACK
-        // budget so we can't accidentally drain the receiver's rate-limit
-        // bucket on a flood of legacy-chain messages.
-        if (acksSent < MAX_ACKS_PER_SYNC_RESPONSE) {
-          try {
-            if (this.transport) {
-              const accepted = this.transport.send(fromPeerId, {
-                type: 'ack' as const,
-                messageId: id,
-                channelId,
-              });
-              console.log(`[decentchat-peer] ACK→${fromPeerId.slice(0,8)} msgId=${id.slice(0,8)} accepted=${accepted} (unverified-surface)`);
-              acksSent++;
-            }
-          } catch (_) {
-            // best-effort
-          }
-        }
-        await this.opts.onIncomingMessage({
-          channelId,
-          workspaceId: resolvedWsId,
-          content,
-          senderId,
-          senderName: storedMsg.senderName,
-          messageId: id,
-          chatType: 'channel',
-          timestamp: ts,
-          replyToId: typeof m.replyToId === 'string' ? m.replyToId : undefined,
-          threadId: typeof m.threadId === 'string' ? m.threadId : undefined,
-        });
-        continue;
+      // HARDENING (pre-existing gap, not introduced here): senderId inside a
+      // synced message is taken at face value — workspace membership of
+      // `fromPeerId` is checked above, but a member could relay messages
+      // attributed to another member. The old chain verification did NOT
+      // prevent this either (it had a surface-to-agent-anyway escape hatch).
+      // Proper fix: require the per-message origin signature the live gossip
+      // path uses (_gossipOriginSignature) on relayed/synced senderIds.
+      const addedCount = this.messageStore.bulkAdd([storedMsg as any]);
+      if (addedCount === 0) {
+        continue; // raced a duplicate — nothing new to ACK or surface
       }
       this.persistMessagesForChannel(channelId);
 
@@ -2231,22 +2309,6 @@ export class DecentChatNodePeer {
       });
     }
 
-    // Summary: if any imports failed, emit a single info-level log line so
-    // operators can see the total without the per-message warning flood.
-    // Also throttled per-peer on the same SYNC_IMPORT_FAIL_LOG_INTERVAL_MS
-    // cadence so a peer stuck on an unverifiable chain doesn't produce one
-    // summary line per sync cycle forever.
-    if (importFailedCount > 0) {
-      const summaryKey = `${fromPeerId}:__summary__`;
-      const lastSummaryAt = this.syncImportFailLastLogAt.get(summaryKey) ?? 0;
-      const now = Date.now();
-      if (now - lastSummaryAt >= DecentChatNodePeer.SYNC_IMPORT_FAIL_LOG_INTERVAL_MS) {
-        this.syncImportFailLastLogAt.set(summaryKey, now);
-        this.opts.log?.info?.(
-          `[decentchat-peer] sync import summary from ${fromPeerId.slice(0, 8)}: ${importFailedCount}/${messages.length} messages failed verification across ${importFailedChannels.size} channel(s)`,
-        );
-      }
-    }
   }
 
   /** Send a message-sync-request to a peer, pulling all messages since given timestamps. */
@@ -2896,6 +2958,10 @@ export class DecentChatNodePeer {
     // offline payloads to avoid immediate duplicate sends in the same handshake cycle.
     await this.resendPendingAcks(peerId);
     await this.flushOfflineQueue(peerId);
+    // Streamed replies are tracked separately from the offline queue — the
+    // streaming path is fire-and-forget, so anything unacked is re-streamed
+    // here the moment the peer comes back.
+    await this.redeliverPendingStreamsToPeer(peerId);
     await this.flushPendingReadReceipts(peerId);
     this.requestSyncForPeer(peerId);
     this.sendManifestSummary(peerId);
@@ -3607,6 +3673,17 @@ export class DecentChatNodePeer {
     return limit ? entries.slice(0, limit) : entries;
   }
 
+  /** Resolve the thread root for a reply: replying to a message that lives in
+   *  a thread continues THAT thread; replying to a root message threads under
+   *  it. Without this, a reply to a non-root thread message would carry
+   *  threadId = <that message's id> — a phantom sub-thread the open thread
+   *  panel (which filters on the root id) never shows. */
+  resolveThreadRootForReply(channelId: string, replyToId: string): string {
+    const target = this.messageStore.getMessages(channelId).find((m) => m.id === replyToId);
+    const rootId = (target as any)?.threadId;
+    return typeof rootId === 'string' && rootId ? rootId : replyToId;
+  }
+
   /** Public convenience: resolve workspace by channelId then call sendMessage. */
   async sendToChannel(
     channelId: string,
@@ -3809,7 +3886,11 @@ export class DecentChatNodePeer {
     }
     for (const peerId of recipients) {
       if (this.transport.getConnectedPeers().includes(peerId)) {
-        this.transport.send(peerId, envelope);
+        if (!this.transport.send(peerId, envelope)) {
+          this.recordStreamFrameFailure(params.messageId, peerId);
+        }
+      } else {
+        this.recordStreamFrameFailure(params.messageId, peerId);
       }
     }
   }
@@ -3819,7 +3900,10 @@ export class DecentChatNodePeer {
     messageId: string;
     model?: AssistantModelMeta;
   }): Promise<void> {
-    if (!this.transport || !this.transport.getConnectedPeers().includes(params.peerId)) return;
+    if (!this.transport || !this.transport.getConnectedPeers().includes(params.peerId)) {
+      this.recordStreamFrameFailure(params.messageId, params.peerId);
+      return;
+    }
     const envelope: any = {
       type: 'stream-start',
       messageId: params.messageId,
@@ -3832,7 +3916,9 @@ export class DecentChatNodePeer {
     if (params.model) {
       envelope.modelMeta = params.model;
     }
-    this.transport.send(params.peerId, envelope);
+    if (!this.transport.send(params.peerId, envelope)) {
+      this.recordStreamFrameFailure(params.messageId, params.peerId);
+    }
   }
 
   async sendStreamDelta(params: {
@@ -3846,7 +3932,11 @@ export class DecentChatNodePeer {
     const envelope = { type: 'stream-delta', messageId: params.messageId, content: params.content };
     for (const peerId of recipients) {
       if (this.transport.getConnectedPeers().includes(peerId)) {
-        this.transport.send(peerId, envelope);
+        if (!this.transport.send(peerId, envelope)) {
+          this.recordStreamFrameFailure(params.messageId, peerId);
+        }
+      } else {
+        this.recordStreamFrameFailure(params.messageId, peerId);
       }
     }
   }
@@ -3856,8 +3946,13 @@ export class DecentChatNodePeer {
     messageId: string;
     content: string;
   }): Promise<void> {
-    if (!this.transport || !this.transport.getConnectedPeers().includes(params.peerId)) return;
-    this.transport.send(params.peerId, { type: 'stream-delta', messageId: params.messageId, content: params.content });
+    if (!this.transport || !this.transport.getConnectedPeers().includes(params.peerId)) {
+      this.recordStreamFrameFailure(params.messageId, params.peerId);
+      return;
+    }
+    if (!this.transport.send(params.peerId, { type: 'stream-delta', messageId: params.messageId, content: params.content })) {
+      this.recordStreamFrameFailure(params.messageId, params.peerId);
+    }
   }
 
   async sendStreamDone(params: {
@@ -3870,7 +3965,11 @@ export class DecentChatNodePeer {
     const envelope = { type: 'stream-done', messageId: params.messageId };
     for (const peerId of recipients) {
       if (this.transport.getConnectedPeers().includes(peerId)) {
-        this.transport.send(peerId, envelope);
+        if (!this.transport.send(peerId, envelope)) {
+          this.recordStreamFrameFailure(params.messageId, peerId);
+        }
+      } else {
+        this.recordStreamFrameFailure(params.messageId, peerId);
       }
     }
   }
@@ -3879,8 +3978,13 @@ export class DecentChatNodePeer {
     peerId: string;
     messageId: string;
   }): Promise<void> {
-    if (!this.transport || !this.transport.getConnectedPeers().includes(params.peerId)) return;
-    this.transport.send(params.peerId, { type: 'stream-done', messageId: params.messageId });
+    if (!this.transport || !this.transport.getConnectedPeers().includes(params.peerId)) {
+      this.recordStreamFrameFailure(params.messageId, params.peerId);
+      return;
+    }
+    if (!this.transport.send(params.peerId, { type: 'stream-done', messageId: params.messageId })) {
+      this.recordStreamFrameFailure(params.messageId, params.peerId);
+    }
   }
 
   // =========================================================================
@@ -4213,6 +4317,7 @@ export class DecentChatNodePeer {
     };
 
     await this.removePendingAck(fromPeerId, messageId);
+    this.markStreamDeliveryAcked(fromPeerId, messageId);
     await this.custodyStore.applyReceipt(fromPeerId, receipt);
     await this.offlineQueue.applyReceipt(fromPeerId, receipt);
 

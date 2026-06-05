@@ -52,5 +52,9 @@ optional_env:
     description: "Default workspace:channel for cron / notification delivery"
     prompt: "Home channel (workspaceId:channelId)"
     password: false
+  - name: DECENTCHAT_CONVERSATION_WINDOW_MINUTES
+    description: "Minutes a channel keeps forwarding non-mention posts after the bot's last exchange there (default: 10; 0 = mention/thread only)"
+    prompt: "Conversation window (minutes)"
+    password: false
 provides_tools:
   - decentchat_search

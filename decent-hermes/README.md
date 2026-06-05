@@ -186,6 +186,7 @@ Send a message to the bot from the DecentChat web client — it should respond.
 | `invites` | `[]` | Invite URLs to auto-join on startup |
 | `data_dir` | `~/.hermes/decentchat/data` | Peer state and message storage |
 | `bridge_port` | `3001` | Local HTTP port for the bridge process |
+| `conversation_window_minutes` | `10` | After the bot's last exchange in a channel, keep replying to non-mention posts there for this many minutes (sliding; a fresh @mention re-arms it; `0` = mention/thread only) |
 | `bridge_script` | bundled | Path to `bridge.js` (override only if relocating the bridge) |
 
 Every key above has an env-var equivalent (`DECENTCHAT_<KEY>`); env vars win over `config.yaml`. The `decentchat_search` semantic-search tool uses a local Ollama embedding model — set `OLLAMA_BASE_URL` (default `http://127.0.0.1:11434`) if your Ollama runs elsewhere.

@@ -30,6 +30,9 @@ export interface BridgeConfig {
   dataDir?: string;
   alias?: string;
   invites?: string[];
+  /** Minutes a channel keeps forwarding non-mention posts after the bot's
+   *  last exchange there (sliding). 0 disables — mention/thread only. */
+  conversationWindowMinutes?: number;
   // Voice/huddle config
   huddleEnabled?: boolean;
   huddleAutoJoin?: boolean;
@@ -100,6 +103,14 @@ export class DecentHermesPeer {
   private dataDir: string;
   private activeStreams = new Map<string, ActiveStreamState>();
 
+  // ── Conversation-window tracking ─────────────────────────────────────────
+  // After the bot is engaged in a channel (mention forwarded or bot reply),
+  // keep forwarding that channel's posts for `conversationWindowMs` without
+  // requiring a fresh @mention. Sliding: every forwarded exchange refreshes
+  // it. A lull closes the gate; a new mention re-arms it.
+  private conversationWindowMs = 10 * 60_000;
+  private channelConversationUntil = new Map<string, number>();
+
   // ── Signaling-state tracking ─────────────────────────────────────────────
   // We mirror the underlying PeerTransport's signaling state here so that
   // `isConnected()` (and therefore the bridge's `/health` endpoint) reports
@@ -124,6 +135,7 @@ export class DecentHermesPeer {
     this.config = config;
     this.alias = config.alias ?? 'Hermes Agent';
     this.dataDir = config.dataDir ?? join(homedir(), '.hermes', 'decentchat', 'data');
+    this.conversationWindowMs = Math.max(0, config.conversationWindowMinutes ?? 10) * 60_000;
     mkdirSync(this.dataDir, { recursive: true });
   }
 
@@ -188,7 +200,7 @@ export class DecentHermesPeer {
           `len=${params.content.length} ` +
           `forward=${forwardTag}` +
           (!decision.forward
-            ? ` reason=channel_post_without_mention (mention @${this.alias || 'Xena'} to get a reply, or reply inside a thread she's in)`
+            ? ` reason=channel_post_without_mention (mention @${this.alias || 'Xena'} to get a reply, reply inside a thread she's in, or chat within ${Math.round(this.conversationWindowMs / 60_000)}min of her last exchange here)`
             : '') +
           ` text="${preview}${params.content.length > previewLen ? '…' : ''}"`
         );
@@ -430,7 +442,10 @@ export class DecentHermesPeer {
     if (params.chatType === 'direct') return { forward: true };
 
     // 1) Explicit mention (either @alias or bare "Xena" as a word).
+    //    A mention (re-)arms the channel's conversation window so plain
+    //    follow-ups keep flowing without re-mentioning every turn.
     if (this.messageMentionsBot(params.content)) {
+      if (params.channelId) this.touchConversationWindow(params.channelId);
       return { forward: true };
     }
 
@@ -446,7 +461,27 @@ export class DecentHermesPeer {
       return { forward: true, reason: 'active_thread' };
     }
 
+    // 3) Open conversation window: the bot recently exchanged messages in
+    //    this channel, so treat plain channel posts as directed at it.
+    //    Forwarding slides the window; a lull lets it expire.
+    if (params.channelId && this.isConversationWindowOpen(params.channelId)) {
+      this.touchConversationWindow(params.channelId);
+      return { forward: true, reason: 'conversation_window' };
+    }
+
     return { forward: false };
+  }
+
+  /** Open/refresh the sliding conversation window for a channel. */
+  private touchConversationWindow(channelId: string): void {
+    if (this.conversationWindowMs <= 0 || !channelId) return;
+    this.channelConversationUntil.set(channelId, Date.now() + this.conversationWindowMs);
+  }
+
+  private isConversationWindowOpen(channelId: string): boolean {
+    if (this.conversationWindowMs <= 0) return false;
+    const until = this.channelConversationUntil.get(channelId);
+    return typeof until === 'number' && Date.now() <= until;
   }
 
   private messageMentionsBot(content: string): boolean {
@@ -544,8 +579,6 @@ export class DecentHermesPeer {
   ): Promise<string> {
     if (!this.peer) throw new Error('Peer not started');
     const messageId = randomUUID();
-    // Default thread to the message we're replying to so replies thread naturally
-    const effectiveThreadId = threadId ?? replyToId;
 
     // Wait briefly for peer connectivity before sending. This avoids the
     // common case where a brief network blip / WebRTC reconnect cycle puts
@@ -556,18 +589,37 @@ export class DecentHermesPeer {
     // Parse chatId: "workspaceId:channelId" or "dm:peerId" or "voice:channelId"
     if (chatId.startsWith('dm:')) {
       const peerId = chatId.slice(3);
-      await this.peer.sendDirectToPeer(peerId, body, effectiveThreadId, replyToId, messageId, model);
+      await this.peer.sendDirectToPeer(peerId, body, threadId ?? replyToId, replyToId, messageId, model);
     } else if (chatId.startsWith('voice:')) {
       const channelId = chatId.slice(6);
+      const effectiveThreadId = this.resolveEffectiveThreadId(channelId, threadId, replyToId);
       await this.peer.sendToChannel(channelId, body, effectiveThreadId, replyToId, messageId, model);
+      this.touchConversationWindow(channelId);
     } else {
       const colonIdx = chatId.indexOf(':');
       if (colonIdx < 0) throw new Error(`Invalid chatId: ${chatId}`);
       // chatId is "workspaceId:channelId"; sendToChannel resolves the workspace itself
       const channelId = chatId.slice(colonIdx + 1);
+      const effectiveThreadId = this.resolveEffectiveThreadId(channelId, threadId, replyToId);
       await this.peer.sendToChannel(channelId, body, effectiveThreadId, replyToId, messageId, model);
+      this.touchConversationWindow(channelId);
     }
     return messageId;
+  }
+
+  /** Default a reply's thread to the replied-to message's THREAD ROOT.
+   *  Falling back to the replyTo id directly created phantom sub-threads:
+   *  the reply carried threadId = <non-root message id>, which the open
+   *  thread panel (filtering on the root id) never displayed — the reply
+   *  was delivered but invisible. */
+  private resolveEffectiveThreadId(
+    channelId: string,
+    threadId?: string,
+    replyToId?: string,
+  ): string | undefined {
+    if (threadId) return threadId;
+    if (!replyToId) return undefined;
+    return this.peer?.resolveThreadRootForReply(channelId, replyToId) ?? replyToId;
   }
 
   async startStream(
@@ -581,7 +633,6 @@ export class DecentHermesPeer {
   ): Promise<string> {
     if (!this.peer) throw new Error('Peer not started');
     const messageId = options.messageId ?? randomUUID();
-    const effectiveThreadId = options.threadId ?? options.replyTo;
 
     await this.waitForRecipientConnectivity(chatId, 5000);
 
@@ -598,7 +649,7 @@ export class DecentHermesPeer {
         peerId,
         channelId: peerId,
         workspaceId: 'direct',
-        threadId: effectiveThreadId,
+        threadId: options.threadId ?? options.replyTo,
         replyToId: options.replyTo,
         model: options.model,
         chunks: [],
@@ -613,6 +664,7 @@ export class DecentHermesPeer {
     const workspaceId = isVoice
       ? (this.resolveWorkspaceForChannel(channelId) ?? '')
       : chatId.slice(0, colonIdx);
+    const effectiveThreadId = this.resolveEffectiveThreadId(channelId, options.threadId, options.replyTo);
 
     await this.peer.startStream({
       channelId,
@@ -699,7 +751,12 @@ export class DecentHermesPeer {
         state.replyToId,
         messageId,
         state.model,
+        state.isDirect && state.peerId ? [state.peerId] : undefined,
       );
+      // The bot just replied here — keep the channel conversational.
+      if (!state.isDirect) {
+        this.touchConversationWindow(state.channelId);
+      }
     }
 
     this.activeStreams.delete(messageId);

@@ -290,8 +290,11 @@ describe('DecentHermesPeer DM metadata', () => {
     // "xenomorph" must NOT match (would be false positive on "xen" prefix
     // without word boundaries, but \bXena\b needs a non-word char right
     // after "xena" — the "m" in "xenomorph" is a word char, so no match).
+    // Sent in a DIFFERENT channel: the lowercase mention above opened
+    // chan-1's conversation window, which would forward anything there —
+    // this assertion is specifically about word-bounded mention matching.
     await capturedPeerOptions.onIncomingMessage({
-      channelId: 'chan-1',
+      channelId: 'chan-2',
       workspaceId: 'ws-1',
       content: 'just watched a movie about a xenomorph',
       senderId: 'peer-456',
