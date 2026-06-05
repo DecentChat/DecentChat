@@ -7180,6 +7180,7 @@ class WorkspaceManager {
       workspaceId: workspace.id,
       name: "general",
       type: "channel",
+      deliveryContract: "bounded-gossip-v1",
       members: [myPeerId],
       accessPolicy: { mode: "public-workspace" },
       createdBy: myPeerId,
@@ -7557,6 +7558,7 @@ class WorkspaceManager {
       workspaceId,
       name,
       type,
+      deliveryContract: this.resolveDeliveryContract({ type, accessPolicy }),
       members: members || workspace.members.map((m) => m.peerId),
       accessPolicy,
       createdBy,
@@ -7611,7 +7613,7 @@ class WorkspaceManager {
     return workspace?.channels.filter((c) => c.type === "dm" && c.members.includes(peerId)) || [];
   }
   isPublicWorkspaceChannel(channel) {
-    return channel.type === "channel" && channel.accessPolicy?.mode === "public-workspace";
+    return this.resolveDeliveryContract(channel) === "bounded-gossip-v1";
   }
   isMemberAllowedInChannel(workspaceId, channelId, peerId) {
     const workspace = this.workspaces.get(workspaceId);
@@ -7665,6 +7667,9 @@ class WorkspaceManager {
       }
     }
     workspace.bans = Array.isArray(workspace.bans) ? workspace.bans.filter((ban) => !!ban && typeof ban.peerId === "string" && typeof ban.bannedBy === "string" && typeof ban.bannedAt === "number") : [];
+    for (const channel of workspace.channels) {
+      channel.deliveryContract = this.resolveDeliveryContract(channel);
+    }
     this.workspaces.set(workspace.id, workspace);
   }
   exportWorkspace(workspaceId) {
@@ -7702,6 +7707,15 @@ class WorkspaceManager {
       normalized.presenceAggregator = true;
     }
     return normalized;
+  }
+  resolveDeliveryContract(channel) {
+    if (channel.deliveryContract === "direct-members-v1" || channel.deliveryContract === "bounded-gossip-v1") {
+      return channel.deliveryContract;
+    }
+    if (channel.type === "channel" && channel.accessPolicy?.mode === "public-workspace") {
+      return "bounded-gossip-v1";
+    }
+    return "direct-members-v1";
   }
 }
 // ../decent-protocol/dist/workspace/WorkspaceDeltaProtocol.js
@@ -8325,6 +8339,18 @@ class SyncProtocol {
       writable: true,
       value: new Map
     });
+    Object.defineProperty(this, "inviteUsageCounts", {
+      enumerable: true,
+      configurable: true,
+      writable: true,
+      value: new Map
+    });
+    Object.defineProperty(this, "outstandingJoinRequests", {
+      enumerable: true,
+      configurable: true,
+      writable: true,
+      value: new Map
+    });
     this.workspaceManager = workspaceManager;
     this.messageStore = messageStore;
     this.sendFn = sendFn;
@@ -8341,9 +8367,11 @@ class SyncProtocol {
         await this.handleJoinRequest(fromPeerId, msg);
         break;
       case "join-accepted":
+        this.resolveOutstandingJoinsFrom(fromPeerId);
         await this.handleJoinAccepted(fromPeerId, msg);
         break;
       case "join-rejected":
+        this.resolveOutstandingJoinsFrom(fromPeerId);
         this.onEvent({ type: "join-rejected", reason: msg.reason });
         break;
       case "member-joined":
@@ -8408,16 +8436,75 @@ class SyncProtocol {
     }
   }
   requestJoin(targetPeerId, inviteCode, myMember, inviteId, options = {}) {
-    const msg = {
+    const build = () => ({
       type: "join-request",
       inviteCode,
       member: myMember,
       inviteId,
+      maxUses: options.maxUses,
       pexServers: this.serverDiscovery?.getHandshakeServers(),
+      peerCapabilities: options.peerCapabilities,
       historySyncMode: options.historySyncMode,
       historyCapabilities: options.historyCapabilities ?? this.defaultHistoryCapabilities()
+    });
+    this.clearOutstandingJoin(inviteCode);
+    const pending = {
+      targetPeerId,
+      inviteCode,
+      build,
+      attempts: 1,
+      maxAttempts: SyncProtocol.JOIN_MAX_ATTEMPTS,
+      timer: null
     };
-    this.sendFn(targetPeerId, { type: "workspace-sync", sync: msg });
+    this.outstandingJoinRequests.set(inviteCode, pending);
+    this.sendFn(targetPeerId, { type: "workspace-sync", sync: build() });
+    this.scheduleJoinResend(pending);
+  }
+  scheduleJoinResend(pending) {
+    const delayIndex = Math.min(pending.attempts - 1, SyncProtocol.JOIN_RESEND_DELAYS_MS.length - 1);
+    const delay = SyncProtocol.JOIN_RESEND_DELAYS_MS[delayIndex];
+    pending.timer = setTimeout(() => {
+      if (this.outstandingJoinRequests.get(pending.inviteCode) !== pending)
+        return;
+      if (pending.attempts >= pending.maxAttempts) {
+        this.outstandingJoinRequests.delete(pending.inviteCode);
+        this.onEvent({
+          type: "join-timeout",
+          targetPeerId: pending.targetPeerId,
+          inviteCode: pending.inviteCode,
+          attempts: pending.attempts
+        });
+        return;
+      }
+      pending.attempts += 1;
+      this.sendFn(pending.targetPeerId, { type: "workspace-sync", sync: pending.build() });
+      this.scheduleJoinResend(pending);
+    }, delay);
+    pending.timer?.unref?.();
+  }
+  clearOutstandingJoin(inviteCode) {
+    const pending = this.outstandingJoinRequests.get(inviteCode);
+    if (!pending)
+      return;
+    if (pending.timer)
+      clearTimeout(pending.timer);
+    this.outstandingJoinRequests.delete(inviteCode);
+  }
+  resolveOutstandingJoinsFrom(fromPeerId) {
+    for (const [inviteCode, pending] of this.outstandingJoinRequests) {
+      if (pending.targetPeerId !== fromPeerId)
+        continue;
+      if (pending.timer)
+        clearTimeout(pending.timer);
+      this.outstandingJoinRequests.delete(inviteCode);
+    }
+  }
+  cancelOutstandingJoins() {
+    for (const pending of this.outstandingJoinRequests.values()) {
+      if (pending.timer)
+        clearTimeout(pending.timer);
+    }
+    this.outstandingJoinRequests.clear();
   }
   broadcastMemberJoined(workspaceId, member, connectedPeerIds) {
     const msg = { type: "member-joined", member };
@@ -8548,6 +8635,18 @@ class SyncProtocol {
       });
       return;
     }
+    const alreadyMember = workspace.members.some((m) => m.peerId === msg.member.peerId);
+    const inviteUsageKey = msg.inviteId ? `${workspace.id}:${msg.inviteId}` : "";
+    if (!alreadyMember && inviteUsageKey && msg.maxUses && msg.maxUses > 0) {
+      const currentUses = this.inviteUsageCounts.get(inviteUsageKey) ?? 0;
+      if (currentUses >= msg.maxUses) {
+        this.sendFn(fromPeerId, {
+          type: "workspace-sync",
+          sync: { type: "join-rejected", reason: "This invite has reached its maximum uses" }
+        });
+        return;
+      }
+    }
     const result = this.workspaceManager.addMember(workspace.id, msg.member);
     if (!result.success) {
       this.sendFn(fromPeerId, {
@@ -8556,9 +8655,27 @@ class SyncProtocol {
       });
       return;
     }
+    if (inviteUsageKey && msg.maxUses && msg.maxUses > 0) {
+      this.inviteUsageCounts.set(inviteUsageKey, (this.inviteUsageCounts.get(inviteUsageKey) ?? 0) + 1);
+    }
+    const exportedWorkspace = this.workspaceManager.exportWorkspace(workspace.id);
+    const memberCount = exportedWorkspace.members.length;
+    const requestorSupportsShellJoin = msg.peerCapabilities?.shellJoin === true;
+    if (requestorSupportsShellJoin && memberCount > SyncProtocol.SHELL_JOIN_THRESHOLD) {
+      const shell = this.workspaceDelta.buildWorkspaceShell(workspace.id);
+      if (shell) {
+        const acceptMsg2 = {
+          type: "join-accepted",
+          shell,
+          pexServers: this.serverDiscovery?.getHandshakeServers()
+        };
+        this.sendFn(fromPeerId, { type: "workspace-sync", sync: acceptMsg2 });
+        this.onEvent({ type: "member-joined", workspaceId: workspace.id, member: msg.member });
+        return;
+      }
+    }
     const historySyncMode = msg.historySyncMode;
     const shouldUsePagedHistory = historySyncMode === "legacy" ? false : historySyncMode === "paged" ? true : msg.historyCapabilities?.supportsPaged === true;
-    const exportedWorkspace = this.workspaceManager.exportWorkspace(workspace.id);
     const snapshot = await this.buildWorkspaceSnapshot(exportedWorkspace);
     const messageHistory = shouldUsePagedHistory ? {} : this.buildLegacyMessageHistory(workspace.id);
     const historyReplicaHints = shouldUsePagedHistory ? this.historyPageProtocol.buildReplicaHints(workspace.id) : undefined;
@@ -8578,21 +8695,44 @@ class SyncProtocol {
     if (msg.pexServers && this.serverDiscovery) {
       this.serverDiscovery.mergeReceivedServers(msg.pexServers);
     }
-    const inviterMembership = msg.workspace.members.find((member) => member.peerId === fromPeerId);
+    if (msg.shell && !msg.workspace) {
+      const workspace2 = this.workspaceDelta.applyWorkspaceShell(this.workspaceManager, msg.shell);
+      this.onEvent({
+        type: "workspace-joined",
+        workspace: workspace2,
+        messageHistory: {},
+        snapshot: msg.snapshot,
+        historyReplicaHints: msg.historyReplicaHints
+      });
+      if (msg.historyReplicaHints?.length) {
+        this.onEvent({
+          type: "history-replica-hints",
+          workspaceId: workspace2.id,
+          hints: msg.historyReplicaHints
+        });
+      }
+      return;
+    }
+    if (!msg.workspace) {
+      console.warn(`Ignoring join-accepted from ${fromPeerId}: missing workspace and shell payload`);
+      return;
+    }
+    const workspace = msg.workspace;
+    const inviterMembership = workspace.members.find((member) => member.peerId === fromPeerId);
     if (!inviterMembership) {
       console.warn(`Ignoring join-accepted from ${fromPeerId}: sender not present in workspace membership`);
       return;
     }
-    this.workspaceManager.importWorkspace(msg.workspace);
+    this.workspaceManager.importWorkspace(workspace);
     for (const [channelId, messages] of Object.entries(msg.messageHistory || {})) {
       await this.messageStore.importMessages(channelId, messages);
     }
     if (msg.historyReplicaHints?.length) {
-      this.applyHistoryReplicaHints(msg.workspace.id, msg.historyReplicaHints);
+      this.applyHistoryReplicaHints(workspace.id, msg.historyReplicaHints);
     }
     this.onEvent({
       type: "workspace-joined",
-      workspace: msg.workspace,
+      workspace,
       messageHistory: msg.messageHistory || {},
       snapshot: msg.snapshot,
       historyReplicaHints: msg.historyReplicaHints
@@ -8600,11 +8740,11 @@ class SyncProtocol {
     if (msg.historyReplicaHints?.length) {
       this.onEvent({
         type: "history-replica-hints",
-        workspaceId: msg.workspace.id,
+        workspaceId: workspace.id,
         hints: msg.historyReplicaHints
       });
     }
-    this.maybeBootstrapRecentHistory(fromPeerId, msg.workspace.id, msg.messageHistory || {}, msg.historyCapabilities);
+    this.maybeBootstrapRecentHistory(fromPeerId, workspace.id, msg.messageHistory || {}, msg.historyCapabilities);
   }
   handleWorkspaceShellRequest(fromPeerId, msg) {
     const shell = this.workspaceDelta.buildWorkspaceShell(msg.workspaceId);
@@ -8770,8 +8910,12 @@ class SyncProtocol {
       return;
     const existing = ws.channels.find((c) => c.id === msg.channel.id);
     if (!existing) {
-      ws.channels.push(msg.channel);
-      this.onEvent({ type: "channel-created", workspaceId: ws.id, channel: msg.channel });
+      const normalizedChannel = {
+        ...msg.channel,
+        deliveryContract: this.resolveDeliveryContract(msg.channel)
+      };
+      ws.channels.push(normalizedChannel);
+      this.onEvent({ type: "channel-created", workspaceId: ws.id, channel: normalizedChannel });
     }
   }
   handleChannelRemoved(msg) {
@@ -9076,6 +9220,15 @@ class SyncProtocol {
       snapshotAt: Date.now()
     };
   }
+  resolveDeliveryContract(channel) {
+    if (channel.deliveryContract === "direct-members-v1" || channel.deliveryContract === "bounded-gossip-v1") {
+      return channel.deliveryContract;
+    }
+    if (channel.type === "channel" && channel.accessPolicy?.mode === "public-workspace") {
+      return "bounded-gossip-v1";
+    }
+    return "direct-members-v1";
+  }
   handlePeerExchange(msg) {
     if (this.serverDiscovery && msg.servers) {
       this.serverDiscovery.mergeReceivedServers(msg.servers);
@@ -9104,6 +9257,12 @@ Object.defineProperty(SyncProtocol, "HISTORY_PAGING_CAPABILITY", {
   writable: true,
   value: "history-pages-v1"
 });
+Object.defineProperty(SyncProtocol, "SHELL_JOIN_THRESHOLD", {
+  enumerable: true,
+  configurable: true,
+  writable: true,
+  value: 100
+});
 Object.defineProperty(SyncProtocol, "HISTORY_BOOTSTRAP_PAGE_SIZE", {
   enumerable: true,
   configurable: true,
@@ -9121,6 +9280,18 @@ Object.defineProperty(SyncProtocol, "HISTORY_BOOTSTRAP_TTL_MS", {
   configurable: true,
   writable: true,
   value: 15000
+});
+Object.defineProperty(SyncProtocol, "JOIN_RESEND_DELAYS_MS", {
+  enumerable: true,
+  configurable: true,
+  writable: true,
+  value: [5000, 1e4, 15000]
+});
+Object.defineProperty(SyncProtocol, "JOIN_MAX_ATTEMPTS", {
+  enumerable: true,
+  configurable: true,
+  writable: true,
+  value: 3
 });
 // ../decent-protocol/dist/workspace/PresenceProtocol.js
 class PresenceProtocol {
@@ -10217,6 +10388,23 @@ class CustodyStore {
 }
 // ../decent-protocol/dist/messages/PreKeyTypes.js
 var PRE_KEY_BUNDLE_VERSION = 1;
+function serializePreKeyBundleForSigning(bundle) {
+  const oneTimePreKeys = bundle.oneTimePreKeys.slice().sort((a, b) => a.keyId - b.keyId).map((entry) => `${entry.keyId}:${entry.publicKey}:${entry.createdAt}`);
+  return JSON.stringify({
+    v: bundle.version,
+    peerId: bundle.peerId,
+    generatedAt: bundle.generatedAt,
+    signingPublicKey: bundle.signingPublicKey,
+    signedPreKey: {
+      keyId: bundle.signedPreKey.keyId,
+      publicKey: bundle.signedPreKey.publicKey,
+      signature: bundle.signedPreKey.signature,
+      createdAt: bundle.signedPreKey.createdAt,
+      expiresAt: bundle.signedPreKey.expiresAt
+    },
+    oneTimePreKeys
+  });
+}
 // ../decent-protocol/dist/messages/PreKeyLifecyclePolicy.js
 var DEFAULT_PRE_KEY_LIFECYCLE_POLICY = Object.freeze({
   signedPreKeyTtlMs: 30 * 24 * 60 * 60 * 1000,
@@ -10456,13 +10644,17 @@ function sanitizeSnapshot(snapshot, fallbackWorkspaceId) {
     const channelCount = toFiniteNumber(snapshot.channelCount);
     if (channelCount === null || !Array.isArray(snapshot.channels))
       return null;
-    const channels = snapshot.channels.filter((channel) => isRecord(channel) && typeof channel.id === "string").map((channel) => ({
-      id: channel.id,
-      name: typeof channel.name === "string" ? channel.name : channel.id,
-      type: typeof channel.type === "string" ? channel.type : "channel",
-      createdAt: toFiniteNumber(channel.createdAt) ?? 0,
-      createdBy: typeof channel.createdBy === "string" ? channel.createdBy : "unknown"
-    }));
+    const channels = snapshot.channels.filter((channel) => isRecord(channel) && typeof channel.id === "string").map((channel) => {
+      const deliveryContract = channel.deliveryContract === "direct-members-v1" || channel.deliveryContract === "bounded-gossip-v1" ? channel.deliveryContract : undefined;
+      return {
+        id: channel.id,
+        name: typeof channel.name === "string" ? channel.name : channel.id,
+        type: typeof channel.type === "string" ? channel.type : "channel",
+        ...deliveryContract ? { deliveryContract } : {},
+        createdAt: toFiniteNumber(channel.createdAt) ?? 0,
+        createdBy: typeof channel.createdBy === "string" ? channel.createdBy : "unknown"
+      };
+    });
     return {
       ...base,
       domain,
@@ -16637,9 +16829,10 @@ class DoubleRatchet {
     }
     await skipMessageKeys(state, message.header.messageNumber);
     const { messageKey, nextChainKey } = await chainKDF(state.recvChainKey);
+    const plaintext = await aesDecrypt(messageKey, message.ciphertext, message.iv);
     state.recvChainKey = nextChainKey;
     state.recvCount++;
-    return aesDecrypt(messageKey, message.ciphertext, message.iv);
+    return plaintext;
   }
 }
 async function dhRatchetStep(state, peerDHPublicKey) {
@@ -18210,7 +18403,7 @@ class NodeMessageProtocol {
     });
   }
   async storePeerPreKeyBundle(peerId, bundle) {
-    const sanitized = await this.sanitizeAndVerifyPeerPreKeyBundle(peerId, bundle);
+    const sanitized = await this.sanitizeAndVerifyPeerPreKeyBundle(peerId, bundle, "network");
     if (!sanitized)
       return false;
     this.peerPreKeyBundles.set(peerId, sanitized);
@@ -18237,7 +18430,7 @@ class NodeMessageProtocol {
       const loaded = await this.persistence.loadPreKeyBundle(peerId);
       if (!loaded)
         return null;
-      const sanitized = await this.sanitizeAndVerifyPeerPreKeyBundle(peerId, loaded);
+      const sanitized = await this.sanitizeAndVerifyPeerPreKeyBundle(peerId, loaded, "persistence");
       if (!sanitized) {
         if (this.persistence?.deletePreKeyBundle) {
           try {
@@ -18412,8 +18605,9 @@ class NodeMessageProtocol {
     await this.persistState(peerId);
     const senderEphemeralPublicKey = await this.exportEcdhPublicKey(senderEphemeral.publicKey);
     if (oneTimeKey) {
+      const { bundleSignature: _staleSig, ...rest } = bundle;
       const consumedBundle = {
-        ...bundle,
+        ...rest,
         oneTimePreKeys: bundle.oneTimePreKeys.slice(1)
       };
       const normalized = this.normalizePeerPreKeyBundle(consumedBundle);
@@ -18641,7 +18835,7 @@ class NodeMessageProtocol {
       publicKey: await this.exportEcdhPublicKey(record.publicKey),
       createdAt: record.createdAt
     })));
-    return {
+    const bundle = {
       version: PRE_KEY_BUNDLE_VERSION,
       peerId: this.myPeerId,
       generatedAt: Date.now(),
@@ -18655,6 +18849,8 @@ class NodeMessageProtocol {
       },
       oneTimePreKeys
     };
+    bundle.bundleSignature = await this.cipher.sign(serializePreKeyBundleForSigning(bundle), this._signingKeyPair.privateKey);
+    return bundle;
   }
   async persistLocalPreKeyState() {
     if (!this.persistence?.saveLocalPreKeyState || !this.localSignedPreKey)
@@ -18707,7 +18903,7 @@ class NodeMessageProtocol {
   hasPeerBundleChanged(before, after) {
     return hasPeerPreKeyBundleChanged(before, after);
   }
-  async sanitizeAndVerifyPeerPreKeyBundle(peerId, bundle) {
+  async sanitizeAndVerifyPeerPreKeyBundle(peerId, bundle, source = "network") {
     const normalized = this.normalizePeerPreKeyBundle(bundle);
     if (!normalized)
       return null;
@@ -18718,11 +18914,21 @@ class NodeMessageProtocol {
       const isValid = await this.cipher.verify(normalized.signedPreKey.publicKey, normalized.signedPreKey.signature, signingKey);
       if (!isValid)
         return null;
+      let oneTimePreKeys = normalized.oneTimePreKeys;
+      if (source === "network") {
+        const bundleSignatureValid = bundle.bundleSignature ? await this.cipher.verify(serializePreKeyBundleForSigning(bundle), bundle.bundleSignature, signingKey) : false;
+        if (!bundleSignatureValid) {
+          if (bundle.bundleSignature) {
+            console.warn(`[PreKey] Rejected one-time pre-keys for ${peerId.slice(0, 8)}: bundle signature failed verification (tamper?)`);
+          }
+          oneTimePreKeys = [];
+        }
+      }
       await this.importEcdhPublicKey(normalized.signedPreKey.publicKey);
-      for (const entry of normalized.oneTimePreKeys) {
+      for (const entry of oneTimePreKeys) {
         await this.importEcdhPublicKey(entry.publicKey);
       }
-      return normalized;
+      return { ...normalized, oneTimePreKeys };
     } catch {
       return null;
     }
@@ -18766,6 +18972,8 @@ var DEFAULT_NEGENTROPY_BATCH_SIZE = 50;
 var EMPTY_NEGENTROPY_FINGERPRINT2 = "0".repeat(64);
 
 class SyncProtocol2 {
+  static JOIN_RESEND_DELAYS_MS = [5000, 1e4, 15000];
+  static JOIN_MAX_ATTEMPTS = 3;
   workspaceManager;
   messageStore;
   sendFn;
@@ -18779,6 +18987,8 @@ class SyncProtocol2 {
   pendingCapabilityFallback = new Map;
   pendingNegentropyResponse = new Map;
   pendingNegentropyBatches = new Map;
+  inviteUsageCounts = new Map;
+  outstandingJoinRequests = new Map;
   constructor(workspaceManager, messageStore, sendFn, onEvent, myPeerId, serverDiscovery, options = {}) {
     this.workspaceManager = workspaceManager;
     this.messageStore = messageStore;
@@ -18811,9 +19021,11 @@ class SyncProtocol2 {
         await this.handleJoinRequest(fromPeerId, msg);
         break;
       case "join-accepted":
+        this.resolveOutstandingJoinsFrom(fromPeerId);
         await this.handleJoinAccepted(fromPeerId, msg);
         break;
       case "join-rejected":
+        this.resolveOutstandingJoinsFrom(fromPeerId);
         this.onEvent({ type: "join-rejected", reason: msg.reason });
         break;
       case "member-joined":
@@ -18847,15 +19059,73 @@ class SyncProtocol2 {
         break;
     }
   }
-  requestJoin(targetPeerId, inviteCode, myMember, inviteId) {
-    const msg = {
+  requestJoin(targetPeerId, inviteCode, myMember, inviteId, options = {}) {
+    const build = () => ({
       type: "join-request",
       inviteCode,
       member: myMember,
       inviteId,
+      maxUses: options.maxUses,
       pexServers: this.serverDiscovery?.getHandshakeServers()
+    });
+    this.clearOutstandingJoin(inviteCode);
+    const pending = {
+      targetPeerId,
+      inviteCode,
+      build,
+      attempts: 1,
+      maxAttempts: SyncProtocol2.JOIN_MAX_ATTEMPTS,
+      timer: null
     };
-    this.sendFn(targetPeerId, { type: "workspace-sync", sync: msg });
+    this.outstandingJoinRequests.set(inviteCode, pending);
+    this.sendFn(targetPeerId, { type: "workspace-sync", sync: build() });
+    this.scheduleJoinResend(pending);
+  }
+  scheduleJoinResend(pending) {
+    const delayIndex = Math.min(pending.attempts - 1, SyncProtocol2.JOIN_RESEND_DELAYS_MS.length - 1);
+    const delay = SyncProtocol2.JOIN_RESEND_DELAYS_MS[delayIndex];
+    pending.timer = setTimeout(() => {
+      if (this.outstandingJoinRequests.get(pending.inviteCode) !== pending)
+        return;
+      if (pending.attempts >= pending.maxAttempts) {
+        this.outstandingJoinRequests.delete(pending.inviteCode);
+        this.onEvent({
+          type: "join-timeout",
+          targetPeerId: pending.targetPeerId,
+          inviteCode: pending.inviteCode,
+          attempts: pending.attempts
+        });
+        return;
+      }
+      pending.attempts += 1;
+      this.sendFn(pending.targetPeerId, { type: "workspace-sync", sync: pending.build() });
+      this.scheduleJoinResend(pending);
+    }, delay);
+    pending.timer?.unref?.();
+  }
+  clearOutstandingJoin(inviteCode) {
+    const pending = this.outstandingJoinRequests.get(inviteCode);
+    if (!pending)
+      return;
+    if (pending.timer)
+      clearTimeout(pending.timer);
+    this.outstandingJoinRequests.delete(inviteCode);
+  }
+  resolveOutstandingJoinsFrom(fromPeerId) {
+    for (const [inviteCode, pending] of this.outstandingJoinRequests) {
+      if (pending.targetPeerId !== fromPeerId)
+        continue;
+      if (pending.timer)
+        clearTimeout(pending.timer);
+      this.outstandingJoinRequests.delete(inviteCode);
+    }
+  }
+  cancelOutstandingJoins() {
+    for (const pending of this.outstandingJoinRequests.values()) {
+      if (pending.timer)
+        clearTimeout(pending.timer);
+    }
+    this.outstandingJoinRequests.clear();
   }
   broadcastMemberJoined(workspaceId, member, connectedPeerIds) {
     const msg = { type: "member-joined", member };
@@ -19156,6 +19426,18 @@ class SyncProtocol2 {
       });
       return;
     }
+    const alreadyMember = workspace.members.some((m) => m.peerId === msg.member.peerId);
+    const usageKey = msg.inviteId ? `${workspace.id}:${msg.inviteId}` : "";
+    if (!alreadyMember && usageKey && msg.maxUses && msg.maxUses > 0) {
+      const currentUses = this.inviteUsageCounts.get(usageKey) ?? 0;
+      if (currentUses >= msg.maxUses) {
+        this.sendFn(fromPeerId, {
+          type: "workspace-sync",
+          sync: { type: "join-rejected", reason: "This invite has reached its maximum uses" }
+        });
+        return;
+      }
+    }
     const result = this.workspaceManager.addMember(workspace.id, msg.member);
     if (!result.success) {
       this.sendFn(fromPeerId, {
@@ -19163,6 +19445,9 @@ class SyncProtocol2 {
         sync: { type: "join-rejected", reason: result.error || "Failed to join" }
       });
       return;
+    }
+    if (usageKey && msg.maxUses && msg.maxUses > 0) {
+      this.inviteUsageCounts.set(usageKey, (this.inviteUsageCounts.get(usageKey) ?? 0) + 1);
     }
     const exportedWorkspace = this.workspaceManager.exportWorkspace(workspace.id);
     const snapshot = await this.buildWorkspaceSnapshot(exportedWorkspace);
@@ -20712,6 +20997,10 @@ class DecentChatNodePeer {
   opts;
   pendingMediaRequests = new Map;
   pendingPreKeyBundleFetches = new Map;
+  lastJoinResultByWorkspace = new Map;
+  permanentlyRejectedInvites = new Set;
+  pendingJoinResolvers = new Map;
+  pendingJoinInviterContext = new Map;
   publishedPreKeyVersionByWorkspace = new Map;
   decryptRecoveryAtByPeer = new Map;
   connectHandshakeAtByPeer = new Map;
@@ -20719,18 +21008,20 @@ class DecentChatNodePeer {
   peerMaintenanceRetryAtByPeer = new Map;
   peerMaintenanceAttemptsByPeer = new Map;
   throttledTransportErrors = new Map;
-  syncImportFailLastLogAt = new Map;
-  static SYNC_IMPORT_FAIL_LOG_INTERVAL_MS = 10 * 60000;
-  unverifiedSurfacedIds = new Set;
-  static UNVERIFIED_SURFACED_MAX = 5000;
-  static UNVERIFIED_SURFACED_STORE_KEY = "unverified-surfaced-msg-ids";
-  unverifiedSurfacedTsByChannel = new Map;
-  static UNVERIFIED_SURFACED_TS_STORE_KEY = "unverified-surfaced-ts-by-channel";
   _gossipSeen = new Map;
   _gossipCleanupInterval = null;
   mediaChunkTimeout = 30000;
   manifestPersistTimer = null;
   botHuddle = null;
+  streamFrameFailures = new Map;
+  pendingStreamDeliveries = new Map;
+  static PENDING_STREAM_STORE_KEY = "pending-stream-deliveries";
+  static STREAM_FRAME_FAILURES_MAX = 500;
+  static STREAM_REDELIVERY_BACKOFF_MS = [5000, 15000, 60000, 300000, 900000];
+  static STREAM_REDELIVERY_MAX_ATTEMPTS = 6;
+  static STREAM_DELIVERY_TTL_MS = 24 * 60 * 60 * 1000;
+  static STREAM_RECONNECT_DEBOUNCE_MS = 5000;
+  static STREAM_DELIVERIES_MAX = 200;
   constructor(opts) {
     this.opts = opts;
     this.store = new FileStore(opts.account.dataDir);
@@ -20829,7 +21120,9 @@ class DecentChatNodePeer {
       throw new Error(`Invalid seed phrase in channels.decentchat.seedPhrase: ${validation.error}`);
     }
     await runDecentChatNodePeerStartupLocked(async () => {
-      const { peerId, keys: { ecdhKeyPair, ecdsaKeyPair } } = await seedMgr.deriveAll(seedPhrase);
+      const { peerId, deviceKeys } = await seedMgr.deriveDeviceKeys(seedPhrase, 0);
+      const ecdhKeyPair = deviceKeys.ecdhKeyPair;
+      const ecdsaKeyPair = deviceKeys.ecdsaKeyPair;
       this.myPeerId = peerId;
       this.cryptoManager.setKeyPair(ecdhKeyPair);
       this.myPublicKey = await this.cryptoManager.exportPublicKey(ecdhKeyPair.publicKey);
@@ -20851,22 +21144,7 @@ class DecentChatNodePeer {
       this.restoreMessages();
       this.restoreManifestState();
       this.restoreCustodianInbox();
-      try {
-        const persistedIds = this.store.get(DecentChatNodePeer.UNVERIFIED_SURFACED_STORE_KEY, []);
-        if (Array.isArray(persistedIds)) {
-          this.unverifiedSurfacedIds = new Set(persistedIds);
-        }
-      } catch (err) {
-        this.opts.log?.warn?.(`[decentchat-peer] failed to restore unverified-surfaced-msg-ids: ${String(err)}`);
-      }
-      try {
-        const persistedTs = this.store.get(DecentChatNodePeer.UNVERIFIED_SURFACED_TS_STORE_KEY, {});
-        if (persistedTs && typeof persistedTs === "object") {
-          this.unverifiedSurfacedTsByChannel = new Map(Object.entries(persistedTs));
-        }
-      } catch (err) {
-        this.opts.log?.warn?.(`[decentchat-peer] failed to restore unverified-surfaced-ts-by-channel: ${String(err)}`);
-      }
+      this.loadPendingStreamDeliveries();
       const configServer = this.opts.account.signalingServer ?? "https://0.peerjs.com/";
       const allServers = [configServer];
       const normalizeUrl = (url) => {
@@ -20968,6 +21246,12 @@ class DecentChatNodePeer {
     if (!invite.peerId) {
       return false;
     }
+    if (invite.inviteId && this.permanentlyRejectedInvites.has(invite.inviteId)) {
+      return false;
+    }
+    if (invite.workspaceId && this.lastJoinResultByWorkspace.get(invite.workspaceId)?.status === "rejected") {
+      return false;
+    }
     if (invite.workspaceId) {
       const workspace = this.workspaceManager.getWorkspace(invite.workspaceId);
       if (workspace?.members.some((member) => member.peerId === this.myPeerId)) {
@@ -21012,7 +21296,7 @@ class DecentChatNodePeer {
       }
     }
   }
-  async persistMessageLocally(channelId, workspaceId, content, threadId, replyToId, messageId, model) {
+  async persistMessageLocally(channelId, workspaceId, content, threadId, replyToId, messageId, model, recipientPeerIds) {
     if (!content.trim())
       return;
     const msg = await this.messageStore.createMessage(channelId, this.myPeerId, content.trim(), "text", threadId);
@@ -21025,6 +21309,197 @@ class DecentChatNodePeer {
     if (added.success) {
       this.persistMessagesForChannel(channelId);
       this.opts.log?.info?.(`[decentchat-peer] persisted message locally: ${msg.id.slice(0, 8)} (${content.length} chars)`);
+      this.registerStreamDelivery({
+        messageId: msg.id,
+        channelId,
+        workspaceId,
+        content: content.trim(),
+        threadId,
+        replyToId,
+        modelMeta: model,
+        isDirect: workspaceId === "direct",
+        recipientPeerIds
+      });
+    }
+  }
+  recordStreamFrameFailure(messageId, peerId) {
+    let failures = this.streamFrameFailures.get(messageId);
+    if (!failures) {
+      failures = new Set;
+      this.streamFrameFailures.set(messageId, failures);
+    }
+    failures.add(peerId);
+    if (this.streamFrameFailures.size > DecentChatNodePeer.STREAM_FRAME_FAILURES_MAX) {
+      const oldest = this.streamFrameFailures.keys().next().value;
+      if (oldest !== undefined)
+        this.streamFrameFailures.delete(oldest);
+    }
+  }
+  registerStreamDelivery(params) {
+    const failures = this.streamFrameFailures.get(params.messageId);
+    this.streamFrameFailures.delete(params.messageId);
+    const recipientIds = params.recipientPeerIds && params.recipientPeerIds.length > 0 ? params.recipientPeerIds : this.getChannelRecipientPeerIds(params.channelId, params.workspaceId);
+    const connected = this.transport?.getConnectedPeers() ?? [];
+    const now = Date.now();
+    const recipients = {};
+    for (const peerId of recipientIds) {
+      if (!peerId || peerId === this.myPeerId)
+        continue;
+      const failed = failures?.has(peerId) || !connected.includes(peerId);
+      recipients[peerId] = { acked: false, attempts: failed ? 0 : 1, lastAttemptAt: failed ? 0 : now };
+    }
+    if (Object.keys(recipients).length === 0)
+      return;
+    this.pendingStreamDeliveries.set(params.messageId, {
+      messageId: params.messageId,
+      channelId: params.channelId,
+      workspaceId: params.workspaceId,
+      content: params.content,
+      ...params.threadId ? { threadId: params.threadId } : {},
+      ...params.replyToId ? { replyToId: params.replyToId } : {},
+      ...params.modelMeta ? { modelMeta: params.modelMeta } : {},
+      ...params.isDirect ? { isDirect: true } : {},
+      createdAt: now,
+      recipients
+    });
+    if (this.pendingStreamDeliveries.size > DecentChatNodePeer.STREAM_DELIVERIES_MAX) {
+      const oldest = Array.from(this.pendingStreamDeliveries.values()).sort((a, b) => a.createdAt - b.createdAt);
+      const excess = this.pendingStreamDeliveries.size - DecentChatNodePeer.STREAM_DELIVERIES_MAX;
+      for (let i = 0;i < excess; i += 1) {
+        this.pendingStreamDeliveries.delete(oldest[i].messageId);
+      }
+    }
+    this.persistPendingStreamDeliveries();
+  }
+  pruneStreamDeliveryIfSettled(messageId) {
+    const entry = this.pendingStreamDeliveries.get(messageId);
+    if (!entry)
+      return;
+    const allSettled = Object.keys(entry.recipients).every((id) => {
+      const r = entry.recipients[id];
+      return r.acked || r.attempts >= DecentChatNodePeer.STREAM_REDELIVERY_MAX_ATTEMPTS;
+    });
+    if (allSettled) {
+      this.pendingStreamDeliveries.delete(messageId);
+    }
+  }
+  markStreamDeliveryAcked(fromPeerId, messageId) {
+    const entry = this.pendingStreamDeliveries.get(messageId);
+    if (!entry)
+      return;
+    const recipient = entry.recipients[fromPeerId];
+    if (!recipient || recipient.acked)
+      return;
+    recipient.acked = true;
+    const stored = this.messageStore.getMessages(entry.channelId).find((m) => m.id === messageId);
+    if (stored && stored.senderId === this.myPeerId && stored.status !== "read") {
+      stored.status = "delivered";
+      this.persistMessagesForChannel(entry.channelId);
+    }
+    this.pruneStreamDeliveryIfSettled(messageId);
+    this.persistPendingStreamDeliveries();
+  }
+  streamFullMessageToPeer(entry, peerId) {
+    if (!this.transport)
+      return false;
+    const start = {
+      type: "stream-start",
+      messageId: entry.messageId,
+      channelId: entry.isDirect ? peerId : entry.channelId,
+      workspaceId: entry.isDirect ? "" : entry.workspaceId,
+      senderId: this.myPeerId,
+      senderName: this.opts.account.alias,
+      isDirect: entry.isDirect === true,
+      ...!entry.isDirect && entry.threadId ? { threadId: entry.threadId } : {},
+      ...!entry.isDirect && entry.replyToId ? { replyToId: entry.replyToId } : {}
+    };
+    if (entry.modelMeta)
+      start.modelMeta = entry.modelMeta;
+    const okStart = this.transport.send(peerId, start);
+    const okDelta = this.transport.send(peerId, { type: "stream-delta", messageId: entry.messageId, content: entry.content });
+    const okDone = this.transport.send(peerId, { type: "stream-done", messageId: entry.messageId });
+    return okStart && okDelta && okDone;
+  }
+  async redeliverPendingStreams() {
+    if (!this.transport || this.pendingStreamDeliveries.size === 0)
+      return;
+    const now = Date.now();
+    const connected = this.transport.getConnectedPeers();
+    let mutated = false;
+    for (const [messageId, entry] of this.pendingStreamDeliveries) {
+      if (now - entry.createdAt > DecentChatNodePeer.STREAM_DELIVERY_TTL_MS) {
+        this.pendingStreamDeliveries.delete(messageId);
+        mutated = true;
+        continue;
+      }
+      for (const peerId of Object.keys(entry.recipients)) {
+        const recipient = entry.recipients[peerId];
+        if (recipient.acked)
+          continue;
+        if (recipient.attempts >= DecentChatNodePeer.STREAM_REDELIVERY_MAX_ATTEMPTS)
+          continue;
+        if (!connected.includes(peerId))
+          continue;
+        const backoffIdx = Math.min(recipient.attempts, DecentChatNodePeer.STREAM_REDELIVERY_BACKOFF_MS.length - 1);
+        if (now - recipient.lastAttemptAt < DecentChatNodePeer.STREAM_REDELIVERY_BACKOFF_MS[backoffIdx])
+          continue;
+        const ok = this.streamFullMessageToPeer(entry, peerId);
+        if (ok)
+          recipient.attempts += 1;
+        recipient.lastAttemptAt = now;
+        mutated = true;
+        this.opts.log?.info?.(`[decentchat-peer] redelivered stream msgId=${messageId.slice(0, 8)} to ${peerId.slice(0, 8)} ` + `attempt=${recipient.attempts}/${DecentChatNodePeer.STREAM_REDELIVERY_MAX_ATTEMPTS} ok=${ok}`);
+      }
+      this.pruneStreamDeliveryIfSettled(messageId);
+    }
+    if (mutated)
+      this.persistPendingStreamDeliveries();
+  }
+  async redeliverPendingStreamsToPeer(peerId) {
+    if (!this.transport || this.pendingStreamDeliveries.size === 0)
+      return;
+    if (!this.transport.getConnectedPeers().includes(peerId))
+      return;
+    const now = Date.now();
+    let mutated = false;
+    for (const [messageId, entry] of this.pendingStreamDeliveries) {
+      if (now - entry.createdAt > DecentChatNodePeer.STREAM_DELIVERY_TTL_MS)
+        continue;
+      const recipient = entry.recipients[peerId];
+      if (!recipient || recipient.acked)
+        continue;
+      if (recipient.attempts >= DecentChatNodePeer.STREAM_REDELIVERY_MAX_ATTEMPTS)
+        continue;
+      if (now - recipient.lastAttemptAt < DecentChatNodePeer.STREAM_RECONNECT_DEBOUNCE_MS)
+        continue;
+      const ok = this.streamFullMessageToPeer(entry, peerId);
+      if (ok)
+        recipient.attempts += 1;
+      recipient.lastAttemptAt = now;
+      mutated = true;
+      this.opts.log?.info?.(`[decentchat-peer] redelivered stream msgId=${messageId.slice(0, 8)} to ${peerId.slice(0, 8)} ` + `on reconnect attempt=${recipient.attempts}/${DecentChatNodePeer.STREAM_REDELIVERY_MAX_ATTEMPTS} ok=${ok}`);
+      this.pruneStreamDeliveryIfSettled(messageId);
+    }
+    if (mutated)
+      this.persistPendingStreamDeliveries();
+  }
+  persistPendingStreamDeliveries() {
+    try {
+      this.store.set(DecentChatNodePeer.PENDING_STREAM_STORE_KEY, Array.from(this.pendingStreamDeliveries.values()));
+    } catch (_) {}
+  }
+  loadPendingStreamDeliveries() {
+    try {
+      const persisted = this.store.get(DecentChatNodePeer.PENDING_STREAM_STORE_KEY, []);
+      if (!Array.isArray(persisted))
+        return;
+      for (const entry of persisted) {
+        if (!entry || typeof entry.messageId !== "string" || !entry.recipients)
+          continue;
+        this.pendingStreamDeliveries.set(entry.messageId, entry);
+      }
+    } catch (err) {
+      this.opts.log?.warn?.(`[decentchat-peer] failed to restore pending stream deliveries: ${String(err)}`);
     }
   }
   async sendMessage(channelId, workspaceId, content, threadId, replyToId, messageId, model) {
@@ -21084,7 +21559,7 @@ class DecentChatNodePeer {
               ...modelMeta.assistant.modelAlias ? { modelAlias: modelMeta.assistant.modelAlias } : {},
               ...modelMeta.assistant.modelLabel ? { modelLabel: modelMeta.assistant.modelLabel } : {}
             } : undefined;
-            this.transport.send(peerId, {
+            const okStart = this.transport.send(peerId, {
               type: "stream-start",
               messageId: msg.id,
               channelId,
@@ -21094,16 +21569,19 @@ class DecentChatNodePeer {
               ...replyToId ? { replyToId } : {},
               ...streamModelMeta ? { modelMeta: streamModelMeta } : {}
             });
-            this.transport.send(peerId, {
+            const okDelta = this.transport.send(peerId, {
               type: "stream-delta",
               messageId: msg.id,
               content: content.trim()
             });
-            this.transport.send(peerId, {
+            const okDone = this.transport.send(peerId, {
               type: "stream-done",
               messageId: msg.id
             });
-            console.log(`[decentchat-peer] stream→${peerId.slice(0, 8)} msgId=${msg.id.slice(0, 8)} model=${streamModelMeta?.modelLabel || streamModelMeta?.modelId || "none"}`);
+            if (!okStart || !okDelta || !okDone) {
+              accepted = false;
+            }
+            console.log(`[decentchat-peer] stream→${peerId.slice(0, 8)} msgId=${msg.id.slice(0, 8)} ok=${accepted} model=${streamModelMeta?.modelLabel || streamModelMeta?.modelId || "none"}`);
           } catch (streamErr) {
             this.opts.log?.warn?.(`[decentchat-peer] stream push to ${peerId.slice(0, 8)} failed: ${String(streamErr)}`);
             accepted = false;
@@ -21294,19 +21772,39 @@ class DecentChatNodePeer {
       }
     }
   }
+  static JOIN_ACCEPT_TIMEOUT_MS = 30000;
+  static PERMANENT_REJECTION_PATTERNS = [
+    "revoked",
+    "expired",
+    "banned",
+    "invalid invite",
+    "invite code not found",
+    "maximum uses"
+  ];
   async joinWorkspace(inviteUri) {
     if (!this.syncProtocol || !this.transport)
       return;
+    const invite = (() => {
+      try {
+        return InviteURI.decode(inviteUri);
+      } catch {
+        return null;
+      }
+    })();
+    if (!invite?.peerId) {
+      this.opts.log?.warn?.("[decentchat-peer] invite missing peer ID; cannot auto-join");
+      return;
+    }
+    if (InviteURI.isExpired(invite)) {
+      this.opts.log?.warn?.("[decentchat-peer] invite has expired; skipping join");
+      if (invite.inviteId)
+        this.permanentlyRejectedInvites.add(invite.inviteId);
+      if (invite.workspaceId) {
+        this.lastJoinResultByWorkspace.set(invite.workspaceId, { status: "rejected", reason: "expired" });
+      }
+      throw new Error("invite expired");
+    }
     try {
-      const invite = InviteURI.decode(inviteUri);
-      if (!invite.peerId) {
-        this.opts.log?.warn?.("[decentchat-peer] invite missing peer ID; cannot auto-join");
-        return;
-      }
-      if (InviteURI.isExpired(invite)) {
-        this.opts.log?.warn?.("[decentchat-peer] invite has expired; skipping join");
-        return;
-      }
       await this.transport.connect(invite.peerId);
       const member = {
         peerId: this.myPeerId,
@@ -21316,11 +21814,61 @@ class DecentChatNodePeer {
         isBot: true,
         joinedAt: Date.now()
       };
-      this.syncProtocol.requestJoin(invite.peerId, invite.inviteCode, member, invite.inviteId);
+      this.pendingJoinInviterContext.set(invite.peerId, {
+        workspaceId: invite.workspaceId,
+        inviteId: invite.inviteId
+      });
+      const outcome = this.awaitJoinOutcome(invite.peerId);
+      this.syncProtocol.requestJoin(invite.peerId, invite.inviteCode, member, invite.inviteId, {
+        maxUses: invite.maxUses
+      });
       this.opts.log?.info(`[decentchat-peer] join request sent to ${invite.peerId}`);
+      const result = await outcome;
+      if (result === "rejected") {
+        throw new Error("join rejected");
+      }
+      if (result === "timeout") {
+        throw new Error("join not acknowledged (timeout)");
+      }
     } catch (err) {
+      this.pendingJoinInviterContext.delete(invite.peerId);
       this.opts.log?.error?.(`[decentchat-peer] join failed: ${String(err)}`);
+      throw err;
     }
+  }
+  awaitJoinOutcome(inviterPeerId) {
+    const existing = this.pendingJoinResolvers.get(inviterPeerId);
+    if (existing) {
+      clearTimeout(existing.timer);
+      this.pendingJoinResolvers.delete(inviterPeerId);
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingJoinResolvers.delete(inviterPeerId);
+        this.pendingJoinInviterContext.delete(inviterPeerId);
+        resolve("timeout");
+      }, DecentChatNodePeer.JOIN_ACCEPT_TIMEOUT_MS);
+      timer?.unref?.();
+      this.pendingJoinResolvers.set(inviterPeerId, {
+        resolve: (outcome) => {
+          clearTimeout(timer);
+          this.pendingJoinResolvers.delete(inviterPeerId);
+          this.pendingJoinInviterContext.delete(inviterPeerId);
+          resolve(outcome);
+        },
+        timer
+      });
+    });
+  }
+  resolvePendingJoins(outcome) {
+    for (const pending of [...this.pendingJoinResolvers.values()]) {
+      pending.resolve(outcome);
+    }
+    this.pendingJoinResolvers.clear();
+  }
+  isPermanentRejection(reason) {
+    const normalized = (reason || "").toLowerCase();
+    return DecentChatNodePeer.PERMANENT_REJECTION_PATTERNS.some((pattern) => normalized.includes(pattern));
   }
   destroy() {
     this.destroyed = true;
@@ -21346,6 +21894,12 @@ class DecentChatNodePeer {
       pending.resolve(false);
     }
     this.pendingPreKeyBundleFetches.clear();
+    for (const pending of this.pendingJoinResolvers.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.pendingJoinResolvers.clear();
+    this.pendingJoinInviterContext.clear();
+    this.syncProtocol?.cancelOutstandingJoins();
     this.botHuddle?.destroy();
     this.botHuddle = null;
     this.signingKeyPair = null;
@@ -21384,6 +21938,7 @@ class DecentChatNodePeer {
       return;
     this._maintenanceInterval = setInterval(() => {
       this.runPeerMaintenancePass();
+      this.redeliverPendingStreams();
     }, 30000);
   }
   extractPeerIdFromTransportError(error) {
@@ -21882,36 +22437,10 @@ class DecentChatNodePeer {
       return;
     if (ws && !ws.members.some((m) => m.peerId === fromPeerId))
       return;
-    let seededAnyChannel = false;
-    const channelTimestamps = new Map;
-    for (const m of messages) {
-      const cid = typeof m.channelId === "string" ? m.channelId : null;
-      const ts = typeof m.timestamp === "number" ? m.timestamp : 0;
-      if (!cid || !ts)
-        continue;
-      const prev = channelTimestamps.get(cid) ?? 0;
-      if (ts > prev)
-        channelTimestamps.set(cid, ts);
-    }
-    for (const [cid, maxTs] of channelTimestamps) {
-      if (!this.unverifiedSurfacedTsByChannel.has(cid)) {
-        const seedTs = Math.max(0, maxTs - 1);
-        this.unverifiedSurfacedTsByChannel.set(cid, seedTs);
-        seededAnyChannel = true;
-        this.opts.log?.info?.(`[decentchat-peer] seeded unverified high-water for channel ${cid.slice(0, 8)} = ${seedTs} ` + `(batchMax=${maxTs}, legacy backfill, newest message still eligible to surface)`);
-      }
-    }
-    if (seededAnyChannel) {
-      try {
-        this.store.set(DecentChatNodePeer.UNVERIFIED_SURFACED_TS_STORE_KEY, Object.fromEntries(this.unverifiedSurfacedTsByChannel));
-      } catch (_) {}
-    }
     this.opts.log?.info?.(`[decentchat-peer] message-sync-response from ${fromPeerId.slice(0, 8)}: ${messages.length} messages`);
     const RECENT_CUTOFF_MS = this.startedAt - 60000;
     const MAX_ACKS_PER_SYNC_RESPONSE = 5;
     let acksSent = 0;
-    const importFailedChannels = new Set;
-    let importFailedCount = 0;
     for (const m of messages) {
       const channelId = typeof m.channelId === "string" ? m.channelId : null;
       const id = typeof m.id === "string" ? m.id : "";
@@ -21931,6 +22460,8 @@ class DecentChatNodePeer {
       const resolvedWsId = wsId || this.findWorkspaceIdForChannel(channelId);
       if (!resolvedWsId)
         continue;
+      if (content.length > 16000)
+        continue;
       const storedMsg = {
         id,
         channelId,
@@ -21939,74 +22470,13 @@ class DecentChatNodePeer {
         senderName: m.senderName || senderId.slice(0, 8),
         content,
         timestamp: ts,
-        type: m.type || "text"
+        type: m.type || "text",
+        ...typeof m.threadId === "string" && m.threadId ? { threadId: m.threadId } : {},
+        ...typeof m.replyToId === "string" && m.replyToId ? { replyToId: m.replyToId } : {},
+        ...typeof m.prevHash === "string" && m.prevHash ? { prevHash: m.prevHash } : {}
       };
-      const importResult = await this.messageStore.importMessages(channelId, [...existing, storedMsg]);
-      if (!importResult?.success) {
-        importFailedCount++;
-        const errMsg = importResult?.error ?? "unknown error";
-        const isStructurallyUnverifiable = errMsg.includes("got undefined") || errMsg.includes("invalid genesis hash");
-        const suppressionKey = `${fromPeerId}:${channelId}`;
-        const lastLoggedAt = this.syncImportFailLastLogAt.get(suppressionKey) ?? 0;
-        const now = Date.now();
-        const shouldLog = !importFailedChannels.has(channelId) && now - lastLoggedAt >= DecentChatNodePeer.SYNC_IMPORT_FAIL_LOG_INTERVAL_MS;
-        importFailedChannels.add(channelId);
-        if (shouldLog) {
-          this.syncImportFailLastLogAt.set(suppressionKey, now);
-          const line = `[decentchat-peer] sync import failed for msg ${id.slice(0, 8)} in channel ${channelId.slice(0, 8)}: ${errMsg} — skipping ACK/persist ` + (isStructurallyUnverifiable ? "(will still surface to agent once — legacy chain) " : "") + `(further failures for this peer/channel suppressed for ${Math.round(DecentChatNodePeer.SYNC_IMPORT_FAIL_LOG_INTERVAL_MS / 60000)}min)`;
-          if (isStructurallyUnverifiable) {
-            this.opts.log?.info?.(line);
-          } else {
-            this.opts.log?.warn?.(line);
-          }
-        }
-        if (!isStructurallyUnverifiable) {
-          continue;
-        }
-        if (this.unverifiedSurfacedIds.has(id)) {
-          continue;
-        }
-        const channelHighWater = this.unverifiedSurfacedTsByChannel.get(channelId) ?? 0;
-        if (ts <= channelHighWater) {
-          continue;
-        }
-        this.unverifiedSurfacedIds.add(id);
-        this.unverifiedSurfacedTsByChannel.set(channelId, ts);
-        if (this.unverifiedSurfacedIds.size > DecentChatNodePeer.UNVERIFIED_SURFACED_MAX) {
-          const first = this.unverifiedSurfacedIds.values().next().value;
-          if (first !== undefined)
-            this.unverifiedSurfacedIds.delete(first);
-        }
-        try {
-          this.store.set(DecentChatNodePeer.UNVERIFIED_SURFACED_STORE_KEY, Array.from(this.unverifiedSurfacedIds));
-          this.store.set(DecentChatNodePeer.UNVERIFIED_SURFACED_TS_STORE_KEY, Object.fromEntries(this.unverifiedSurfacedTsByChannel));
-        } catch (_) {}
-        this.opts.log?.info?.(`[decentchat-peer] surfacing unverified msg ${id.slice(0, 8)} to agent ` + `(legacy chain in ${channelId.slice(0, 8)}) — will not persist`);
-        if (acksSent < MAX_ACKS_PER_SYNC_RESPONSE) {
-          try {
-            if (this.transport) {
-              const accepted = this.transport.send(fromPeerId, {
-                type: "ack",
-                messageId: id,
-                channelId
-              });
-              console.log(`[decentchat-peer] ACK→${fromPeerId.slice(0, 8)} msgId=${id.slice(0, 8)} accepted=${accepted} (unverified-surface)`);
-              acksSent++;
-            }
-          } catch (_) {}
-        }
-        await this.opts.onIncomingMessage({
-          channelId,
-          workspaceId: resolvedWsId,
-          content,
-          senderId,
-          senderName: storedMsg.senderName,
-          messageId: id,
-          chatType: "channel",
-          timestamp: ts,
-          replyToId: typeof m.replyToId === "string" ? m.replyToId : undefined,
-          threadId: typeof m.threadId === "string" ? m.threadId : undefined
-        });
+      const addedCount = this.messageStore.bulkAdd([storedMsg]);
+      if (addedCount === 0) {
         continue;
       }
       this.persistMessagesForChannel(channelId);
@@ -22049,15 +22519,6 @@ class DecentChatNodePeer {
         replyToId: typeof m.replyToId === "string" ? m.replyToId : undefined,
         threadId: typeof m.threadId === "string" ? m.threadId : undefined
       });
-    }
-    if (importFailedCount > 0) {
-      const summaryKey = `${fromPeerId}:__summary__`;
-      const lastSummaryAt = this.syncImportFailLastLogAt.get(summaryKey) ?? 0;
-      const now = Date.now();
-      if (now - lastSummaryAt >= DecentChatNodePeer.SYNC_IMPORT_FAIL_LOG_INTERVAL_MS) {
-        this.syncImportFailLastLogAt.set(summaryKey, now);
-        this.opts.log?.info?.(`[decentchat-peer] sync import summary from ${fromPeerId.slice(0, 8)}: ${importFailedCount}/${messages.length} messages failed verification across ${importFailedChannels.size} channel(s)`);
-      }
     }
   }
   sendMessageSyncRequest(peerId, workspaceId, channelTimestamps = {}) {
@@ -22580,6 +23041,7 @@ class DecentChatNodePeer {
   async resumePeerSession(peerId) {
     await this.resendPendingAcks(peerId);
     await this.flushOfflineQueue(peerId);
+    await this.redeliverPendingStreamsToPeer(peerId);
     await this.flushPendingReadReceipts(peerId);
     this.requestSyncForPeer(peerId);
     this.sendManifestSummary(peerId);
@@ -22660,6 +23122,8 @@ class DecentChatNodePeer {
     switch (event.type) {
       case "workspace-joined": {
         this.opts.log?.info(`[decentchat-peer] joined workspace: ${event.workspace.id}`);
+        this.lastJoinResultByWorkspace.set(event.workspace.id, { status: "accepted" });
+        this.resolvePendingJoins("accepted");
         this.persistWorkspaces();
         this.recordManifestDomain("workspace-manifest", event.workspace.id, {
           operation: "update",
@@ -22731,9 +23195,32 @@ class DecentChatNodePeer {
         });
         break;
       }
-      case "join-rejected":
-        this.opts.log?.warn?.(`[decentchat-peer] join REJECTED: ${event.reason || "unknown reason"}`);
+      case "join-rejected": {
+        const reason = event.reason || "unknown reason";
+        this.opts.log?.warn?.(`[decentchat-peer] join REJECTED: ${reason}`);
+        const permanent = this.isPermanentRejection(reason);
+        for (const inviterPeerId of this.pendingJoinInviterContext.keys()) {
+          const ctx = this.pendingJoinInviterContext.get(inviterPeerId);
+          if (ctx?.workspaceId) {
+            this.lastJoinResultByWorkspace.set(ctx.workspaceId, { status: "rejected", reason });
+          }
+          if (permanent && ctx?.inviteId) {
+            this.permanentlyRejectedInvites.add(ctx.inviteId);
+          }
+        }
+        this.resolvePendingJoins("rejected");
         break;
+      }
+      case "join-timeout": {
+        const { targetPeerId, inviteCode, attempts } = event;
+        this.opts.log?.warn?.(`[decentchat-peer] join TIMED OUT after ${attempts} attempt(s) to ${targetPeerId} (invite ${inviteCode})`);
+        const ctx = this.pendingJoinInviterContext.get(targetPeerId);
+        if (ctx?.workspaceId && !this.lastJoinResultByWorkspace.has(ctx.workspaceId)) {
+          this.opts.log?.info?.(`[decentchat-peer] join to workspace ${ctx.workspaceId} unacknowledged; will retry if attempts remain`);
+        }
+        this.resolvePendingJoins("timeout");
+        break;
+      }
       case "sync-complete":
       default:
         break;
@@ -23099,6 +23586,11 @@ class DecentChatNodePeer {
     }).sort((a, b) => (a.name ?? a.id).localeCompare(b.name ?? b.id));
     return limit ? entries.slice(0, limit) : entries;
   }
+  resolveThreadRootForReply(channelId, replyToId) {
+    const target = this.messageStore.getMessages(channelId).find((m) => m.id === replyToId);
+    const rootId = target?.threadId;
+    return typeof rootId === "string" && rootId ? rootId : replyToId;
+  }
   async sendToChannel(channelId, content, threadId, replyToId, messageId, model) {
     const workspaceId = this.findWorkspaceIdForChannel(channelId);
     return this.sendMessage(channelId, workspaceId, content, threadId, replyToId, messageId, model);
@@ -23271,13 +23763,19 @@ class DecentChatNodePeer {
     }
     for (const peerId of recipients) {
       if (this.transport.getConnectedPeers().includes(peerId)) {
-        this.transport.send(peerId, envelope);
+        if (!this.transport.send(peerId, envelope)) {
+          this.recordStreamFrameFailure(params.messageId, peerId);
+        }
+      } else {
+        this.recordStreamFrameFailure(params.messageId, peerId);
       }
     }
   }
   async startDirectStream(params) {
-    if (!this.transport || !this.transport.getConnectedPeers().includes(params.peerId))
+    if (!this.transport || !this.transport.getConnectedPeers().includes(params.peerId)) {
+      this.recordStreamFrameFailure(params.messageId, params.peerId);
       return;
+    }
     const envelope = {
       type: "stream-start",
       messageId: params.messageId,
@@ -23290,7 +23788,9 @@ class DecentChatNodePeer {
     if (params.model) {
       envelope.modelMeta = params.model;
     }
-    this.transport.send(params.peerId, envelope);
+    if (!this.transport.send(params.peerId, envelope)) {
+      this.recordStreamFrameFailure(params.messageId, params.peerId);
+    }
   }
   async sendStreamDelta(params) {
     if (!this.transport)
@@ -23299,14 +23799,22 @@ class DecentChatNodePeer {
     const envelope = { type: "stream-delta", messageId: params.messageId, content: params.content };
     for (const peerId of recipients) {
       if (this.transport.getConnectedPeers().includes(peerId)) {
-        this.transport.send(peerId, envelope);
+        if (!this.transport.send(peerId, envelope)) {
+          this.recordStreamFrameFailure(params.messageId, peerId);
+        }
+      } else {
+        this.recordStreamFrameFailure(params.messageId, peerId);
       }
     }
   }
   async sendDirectStreamDelta(params) {
-    if (!this.transport || !this.transport.getConnectedPeers().includes(params.peerId))
+    if (!this.transport || !this.transport.getConnectedPeers().includes(params.peerId)) {
+      this.recordStreamFrameFailure(params.messageId, params.peerId);
       return;
-    this.transport.send(params.peerId, { type: "stream-delta", messageId: params.messageId, content: params.content });
+    }
+    if (!this.transport.send(params.peerId, { type: "stream-delta", messageId: params.messageId, content: params.content })) {
+      this.recordStreamFrameFailure(params.messageId, params.peerId);
+    }
   }
   async sendStreamDone(params) {
     if (!this.transport)
@@ -23315,14 +23823,22 @@ class DecentChatNodePeer {
     const envelope = { type: "stream-done", messageId: params.messageId };
     for (const peerId of recipients) {
       if (this.transport.getConnectedPeers().includes(peerId)) {
-        this.transport.send(peerId, envelope);
+        if (!this.transport.send(peerId, envelope)) {
+          this.recordStreamFrameFailure(params.messageId, peerId);
+        }
+      } else {
+        this.recordStreamFrameFailure(params.messageId, peerId);
       }
     }
   }
   async sendDirectStreamDone(params) {
-    if (!this.transport || !this.transport.getConnectedPeers().includes(params.peerId))
+    if (!this.transport || !this.transport.getConnectedPeers().includes(params.peerId)) {
+      this.recordStreamFrameFailure(params.messageId, params.peerId);
       return;
-    this.transport.send(params.peerId, { type: "stream-done", messageId: params.messageId });
+    }
+    if (!this.transport.send(params.peerId, { type: "stream-done", messageId: params.messageId })) {
+      this.recordStreamFrameFailure(params.messageId, params.peerId);
+    }
   }
   async handleMediaRequest(fromPeerId, request) {
     if (!this.transport)
@@ -23588,6 +24104,7 @@ class DecentChatNodePeer {
       }
     };
     await this.removePendingAck(fromPeerId, messageId);
+    this.markStreamDeliveryAcked(fromPeerId, messageId);
     await this.custodyStore.applyReceipt(fromPeerId, receipt);
     await this.offlineQueue.applyReceipt(fromPeerId, receipt);
     this.recordManifestDomain("receipt", typeof msg?.channelId === "string" ? this.findWorkspaceIdForChannel(msg.channelId) : undefined, {
@@ -24456,6 +24973,8 @@ class DecentHermesPeer {
   alias;
   dataDir;
   activeStreams = new Map;
+  conversationWindowMs = 10 * 60000;
+  channelConversationUntil = new Map;
   hasSignalingState = false;
   anySignalingConnected = false;
   signalingDownSince = null;
@@ -24468,6 +24987,7 @@ class DecentHermesPeer {
     this.config = config;
     this.alias = config.alias ?? "Hermes Agent";
     this.dataDir = config.dataDir ?? join3(homedir2(), ".hermes", "decentchat", "data");
+    this.conversationWindowMs = Math.max(0, config.conversationWindowMinutes ?? 10) * 60000;
     mkdirSync2(this.dataDir, { recursive: true });
   }
   async start() {
@@ -24512,7 +25032,7 @@ class DecentHermesPeer {
         const previewLen = Math.min(params.content.length, 80);
         const preview = params.content.slice(0, previewLen).replace(/\s+/g, " ");
         const forwardTag = decision.reason ? `${decision.forward}(${decision.reason})` : String(decision.forward);
-        console.log(`[decent-hermes-peer] inbound message ` + `chatType=${params.chatType} ` + `from=${(params.senderName || params.senderId).slice(0, 24)} ` + `chan=${(params.channelId || "").slice(0, 8)} ` + `ws=${(params.workspaceId || "").slice(0, 8)} ` + `thread=${(params.threadId || "").slice(0, 8)} ` + `len=${params.content.length} ` + `forward=${forwardTag}` + (!decision.forward ? ` reason=channel_post_without_mention (mention @${this.alias || "Xena"} to get a reply, or reply inside a thread she's in)` : "") + ` text="${preview}${params.content.length > previewLen ? "…" : ""}"`);
+        console.log(`[decent-hermes-peer] inbound message ` + `chatType=${params.chatType} ` + `from=${(params.senderName || params.senderId).slice(0, 24)} ` + `chan=${(params.channelId || "").slice(0, 8)} ` + `ws=${(params.workspaceId || "").slice(0, 8)} ` + `thread=${(params.threadId || "").slice(0, 8)} ` + `len=${params.content.length} ` + `forward=${forwardTag}` + (!decision.forward ? ` reason=channel_post_without_mention (mention @${this.alias || "Xena"} to get a reply, reply inside a thread she's in, or chat within ${Math.round(this.conversationWindowMs / 60000)}min of her last exchange here)` : "") + ` text="${preview}${params.content.length > previewLen ? "…" : ""}"`);
         if (!decision.forward) {
           return;
         }
@@ -24667,12 +25187,29 @@ class DecentHermesPeer {
     if (params.chatType === "direct")
       return { forward: true };
     if (this.messageMentionsBot(params.content)) {
+      if (params.channelId)
+        this.touchConversationWindow(params.channelId);
       return { forward: true };
     }
     if (params.threadId && params.channelId && this.peer?.hasMyMessageInChannelThread(params.channelId, params.threadId)) {
       return { forward: true, reason: "active_thread" };
     }
+    if (params.channelId && this.isConversationWindowOpen(params.channelId)) {
+      this.touchConversationWindow(params.channelId);
+      return { forward: true, reason: "conversation_window" };
+    }
     return { forward: false };
+  }
+  touchConversationWindow(channelId) {
+    if (this.conversationWindowMs <= 0 || !channelId)
+      return;
+    this.channelConversationUntil.set(channelId, Date.now() + this.conversationWindowMs);
+  }
+  isConversationWindowOpen(channelId) {
+    if (this.conversationWindowMs <= 0)
+      return false;
+    const until = this.channelConversationUntil.get(channelId);
+    return typeof until === "number" && Date.now() <= until;
   }
   messageMentionsBot(content) {
     if (!content)
@@ -24739,28 +25276,37 @@ class DecentHermesPeer {
     if (!this.peer)
       throw new Error("Peer not started");
     const messageId = randomUUID2();
-    const effectiveThreadId = threadId ?? replyToId;
     await this.waitForRecipientConnectivity(chatId, 5000);
     if (chatId.startsWith("dm:")) {
       const peerId = chatId.slice(3);
-      await this.peer.sendDirectToPeer(peerId, body, effectiveThreadId, replyToId, messageId, model);
+      await this.peer.sendDirectToPeer(peerId, body, threadId ?? replyToId, replyToId, messageId, model);
     } else if (chatId.startsWith("voice:")) {
       const channelId = chatId.slice(6);
+      const effectiveThreadId = this.resolveEffectiveThreadId(channelId, threadId, replyToId);
       await this.peer.sendToChannel(channelId, body, effectiveThreadId, replyToId, messageId, model);
+      this.touchConversationWindow(channelId);
     } else {
       const colonIdx = chatId.indexOf(":");
       if (colonIdx < 0)
         throw new Error(`Invalid chatId: ${chatId}`);
       const channelId = chatId.slice(colonIdx + 1);
+      const effectiveThreadId = this.resolveEffectiveThreadId(channelId, threadId, replyToId);
       await this.peer.sendToChannel(channelId, body, effectiveThreadId, replyToId, messageId, model);
+      this.touchConversationWindow(channelId);
     }
     return messageId;
+  }
+  resolveEffectiveThreadId(channelId, threadId, replyToId) {
+    if (threadId)
+      return threadId;
+    if (!replyToId)
+      return;
+    return this.peer?.resolveThreadRootForReply(channelId, replyToId) ?? replyToId;
   }
   async startStream(chatId, options = {}) {
     if (!this.peer)
       throw new Error("Peer not started");
     const messageId = options.messageId ?? randomUUID2();
-    const effectiveThreadId = options.threadId ?? options.replyTo;
     await this.waitForRecipientConnectivity(chatId, 5000);
     if (chatId.startsWith("dm:")) {
       const peerId = chatId.slice(3);
@@ -24775,7 +25321,7 @@ class DecentHermesPeer {
         peerId,
         channelId: peerId,
         workspaceId: "direct",
-        threadId: effectiveThreadId,
+        threadId: options.threadId ?? options.replyTo,
         replyToId: options.replyTo,
         model: options.model,
         chunks: []
@@ -24788,6 +25334,7 @@ class DecentHermesPeer {
     if (!channelId)
       throw new Error(`Invalid chatId: ${chatId}`);
     const workspaceId = isVoice ? this.resolveWorkspaceForChannel(channelId) ?? "" : chatId.slice(0, colonIdx);
+    const effectiveThreadId = this.resolveEffectiveThreadId(channelId, options.threadId, options.replyTo);
     await this.peer.startStream({
       channelId,
       workspaceId,
@@ -24864,7 +25411,10 @@ class DecentHermesPeer {
     }
     const fullContent = state.chunks.join("").trim();
     if (fullContent) {
-      await this.peer.persistMessageLocally(state.channelId, state.workspaceId, fullContent, state.threadId, state.replyToId, messageId, state.model);
+      await this.peer.persistMessageLocally(state.channelId, state.workspaceId, fullContent, state.threadId, state.replyToId, messageId, state.model, state.isDirect && state.peerId ? [state.peerId] : undefined);
+      if (!state.isDirect) {
+        this.touchConversationWindow(state.channelId);
+      }
     }
     this.activeStreams.delete(messageId);
   }
@@ -25163,6 +25713,8 @@ var ALIAS = getArg("alias", process.env.DECENTCHAT_ALIAS ?? "Hermes Agent");
 var SIGNALING = getArg("signaling-server", process.env.DECENTCHAT_SIGNALING_SERVER ?? "https://0.peerjs.com/");
 var INVITES_RAW = getArg("invites", process.env.DECENTCHAT_INVITES ?? "");
 var INVITES = INVITES_RAW ? INVITES_RAW.split(",").map((s) => s.trim()).filter(Boolean) : [];
+var CONVERSATION_WINDOW_RAW = getArg("conversation-window-minutes", process.env.DECENTCHAT_CONVERSATION_WINDOW_MINUTES ?? "10");
+var CONVERSATION_WINDOW_MINUTES = Number.isFinite(parseFloat(CONVERSATION_WINDOW_RAW)) ? parseFloat(CONVERSATION_WINDOW_RAW) : 10;
 var HUDDLE_ENABLED = !hasFlag("no-huddle");
 var HUDDLE_AUTO_JOIN = !hasFlag("no-auto-join");
 var STT_ENGINE = getArg("stt-engine", process.env.DECENTCHAT_STT_ENGINE ?? "whisper-cpp");
@@ -25181,6 +25733,7 @@ async function main() {
     ...DATA_DIR ? { dataDir: DATA_DIR } : {},
     alias: ALIAS,
     invites: INVITES,
+    conversationWindowMinutes: CONVERSATION_WINDOW_MINUTES,
     huddleEnabled: HUDDLE_ENABLED,
     huddleAutoJoin: HUDDLE_AUTO_JOIN,
     ...STT_ENGINE ? { sttEngine: STT_ENGINE } : {},

@@ -140,6 +140,9 @@ class DecentChatAdapter(BasePlatformAdapter):
             "signaling_server", "https://0.peerjs.com/"
         )
         self._alias: str = config.extra.get("alias", "Hermes Agent")
+        # Conversation window (minutes) — forwarded to the bridge so config.yaml
+        # works without an env var. None = bridge default (10).
+        self._conversation_window_minutes = config.extra.get("conversation_window_minutes")
         from hermes_constants import get_hermes_dir
         self._data_dir: Path = Path(
             config.extra.get(
@@ -290,6 +293,8 @@ class DecentChatAdapter(BasePlatformAdapter):
             ]
             if self._invites:
                 cmd += ["--invites", ",".join(self._invites)]
+            if self._conversation_window_minutes is not None:
+                cmd += ["--conversation-window-minutes", str(self._conversation_window_minutes)]
             if self._stt_engine:
                 cmd += ["--stt-engine", self._stt_engine]
             if self._tts_engine:
@@ -491,13 +496,27 @@ class DecentChatAdapter(BasePlatformAdapter):
     WATCHDOG_POLL_INTERVAL_MIN = 5       # unstable bridge → probe more frequently
     WATCHDOG_POLL_INTERVAL_MAX = 60      # healthy bridge → back off probe frequency
     WATCHDOG_POLL_RECOVERY_STEP = 5      # increase poll interval by this step on healthy checks
-    WATCHDOG_FAIL_THRESHOLD = 2          # consecutive failures → respawn
-    WATCHDOG_HEALTH_TIMEOUT = 5          # seconds per /health request
+    WATCHDOG_FAIL_THRESHOLD = 3          # consecutive failures → respawn (busy event
+                                         #   loop can drop 1-2 polls during sync storms;
+                                         #   3 still recovers a hung bridge within ~2 min)
+    WATCHDOG_HEALTH_TIMEOUT = 8          # seconds per /health request (bridge can block
+                                         #   for a few seconds during sync import storms)
     WATCHDOG_STARTUP_GRACE = 5           # seconds to let a fresh bridge settle
     WATCHDOG_RESPAWN_READY_TIMEOUT = 30  # seconds to wait for a respawn to report healthy
     WATCHDOG_MAX_RESPAWNS = 5            # hard cap on consecutive respawn attempts
-    WATCHDOG_RESPAWN_BACKOFF_BASE = 1    # exponential backoff base seconds
-    WATCHDOG_RESPAWN_BACKOFF_MAX = 30    # max backoff wait between respawns
+
+    # ---- Respawn backoff (anti-churn) -------------------------------------
+    # Live forensics showed the watchdog SIGKILLing the bridge in tight ~5s
+    # respawn loops: each restart triggers a heavy reconnect + re-sync, which
+    # starves /health, which trips the watchdog again. To break that loop we
+    # escalate the wait between respawns whenever the bridge dies *young* (i.e.
+    # it never reached a stable uptime before failing again). A respawn that
+    # survives WATCHDOG_HEALTHY_RESET_SECONDS resets the ladder to immediate.
+    WATCHDOG_YOUNG_UPTIME_SECONDS = 60   # bridge dying within this window = "churning"
+    WATCHDOG_HEALTHY_RESET_SECONDS = 600  # stable this long → reset backoff ladder
+    # Backoff ladder applied to consecutive young deaths. First respawn is
+    # immediate-ish (index 0); subsequent young deaths escalate and cap.
+    WATCHDOG_RESPAWN_BACKOFF_LADDER = (0, 10, 30, 60, 120)
 
     def _watchdog_health_url(self) -> str:
         host = str(getattr(self, "_bridge_host", "127.0.0.1")).strip() or "127.0.0.1"
@@ -510,6 +529,7 @@ class DecentChatAdapter(BasePlatformAdapter):
     async def _bridge_watchdog(self) -> None:
         """Periodic bridge-health watchdog. Runs until disconnect()."""
         import aiohttp  # local import — keeps top-level imports lean
+        import time as _time
 
         # Short grace period so the freshly-spawned bridge from connect()
         # isn't immediately probed on top of its own phase-2 waits.
@@ -520,6 +540,13 @@ class DecentChatAdapter(BasePlatformAdapter):
 
         consecutive_failures = 0
         consecutive_respawns = 0
+        # Index into WATCHDOG_RESPAWN_BACKOFF_LADDER. Advances each time the
+        # bridge dies "young" (before reaching a stable uptime); resets to 0
+        # once the bridge survives WATCHDOG_HEALTHY_RESET_SECONDS.
+        backoff_index = 0
+        # Wall-clock time the currently-supervised bridge was (re)started.
+        # connect() spawned the live bridge; treat now as its start time.
+        bridge_started_at = _time.monotonic()
         poll_interval = float(self.WATCHDOG_POLL_INTERVAL)
         health_url = self._watchdog_health_url()
 
@@ -539,6 +566,8 @@ class DecentChatAdapter(BasePlatformAdapter):
 
         async def _respawn_or_escalate(respawn_reason: str) -> None:
             nonlocal consecutive_respawns
+            nonlocal backoff_index
+            nonlocal bridge_started_at
             nonlocal poll_interval
 
             consecutive_respawns += 1
@@ -564,18 +593,55 @@ class DecentChatAdapter(BasePlatformAdapter):
                     pass
                 raise RuntimeError(message)
 
-            backoff_seconds = min(
-                self.WATCHDOG_RESPAWN_BACKOFF_MAX,
-                self.WATCHDOG_RESPAWN_BACKOFF_BASE * (2 ** (consecutive_respawns - 1)),
+            # Uptime-aware backoff: a bridge that dies "young" (before reaching
+            # a stable uptime) is churning, so escalate the wait. A bridge that
+            # ran a good while before failing gets a fresh, immediate respawn.
+            # The very first respawn stays immediate-ish (current behavior);
+            # escalation kicks in only when the bridge keeps dying young.
+            uptime = _time.monotonic() - bridge_started_at
+            if uptime >= self.WATCHDOG_HEALTHY_RESET_SECONDS:
+                # Bridge had been stable for a long time before dying — this is
+                # an isolated failure, not churn. Reset the ladder and treat
+                # this as the first respawn of a fresh sequence so isolated
+                # failures spread over days can never accumulate into the
+                # max-respawn circuit breaker.
+                backoff_index = 0
+                consecutive_respawns = 1
+                logger.info(
+                    "[%s] Watchdog: bridge ran %.0fs (>= %ds) before dying — "
+                    "resetting respawn backoff ladder and respawn count",
+                    self.name, uptime, self.WATCHDOG_HEALTHY_RESET_SECONDS,
+                )
+            elif uptime < self.WATCHDOG_YOUNG_UPTIME_SECONDS and consecutive_respawns > 1:
+                # Died young AND this isn't the first respawn → escalate one rung
+                # up the backoff ladder to break the respawn-churn loop.
+                backoff_index = min(
+                    backoff_index + 1,
+                    len(self.WATCHDOG_RESPAWN_BACKOFF_LADDER) - 1,
+                )
+            # else: first respawn, or medium uptime (between young and reset
+            # thresholds) — hold the current rung. The first respawn keeps the
+            # immediate index-0 wait; medium uptime is neither clearly churning
+            # nor clearly stable.
+
+            backoff_seconds = self.WATCHDOG_RESPAWN_BACKOFF_LADDER[backoff_index]
+            logger.warning(
+                "[%s] Watchdog: respawn attempt %d/%d, backoff=%ds "
+                "(prev uptime=%.0fs, young<%ds, ladder rung %d/%d) (reason: %s)",
+                self.name,
+                consecutive_respawns,
+                self.WATCHDOG_MAX_RESPAWNS,
+                backoff_seconds,
+                uptime,
+                self.WATCHDOG_YOUNG_UPTIME_SECONDS,
+                backoff_index,
+                len(self.WATCHDOG_RESPAWN_BACKOFF_LADDER) - 1,
+                respawn_reason,
             )
             if backoff_seconds > 0:
-                logger.warning(
-                    "[%s] Watchdog: respawn attempt %d/%d in %ss (reason: %s)",
-                    self.name,
-                    consecutive_respawns,
-                    self.WATCHDOG_MAX_RESPAWNS,
-                    backoff_seconds,
-                    respawn_reason,
+                logger.info(
+                    "[%s] Watchdog: delaying respawn by %ds to avoid respawn churn",
+                    self.name, backoff_seconds,
                 )
                 await asyncio.sleep(backoff_seconds)
 
@@ -583,6 +649,9 @@ class DecentChatAdapter(BasePlatformAdapter):
                 await self._restart_bridge(reason=respawn_reason)
             except Exception as err:
                 logger.exception("[%s] Watchdog: restart failed: %s", self.name, err)
+            # Mark the new bridge's start time regardless of whether the respawn
+            # fully succeeded, so the next death's uptime measurement is honest.
+            bridge_started_at = _time.monotonic()
             poll_interval = float(self.WATCHDOG_POLL_INTERVAL_MIN)
 
         while True:
@@ -660,7 +729,24 @@ class DecentChatAdapter(BasePlatformAdapter):
                         consecutive_failures,
                     )
                 consecutive_failures = 0
-                consecutive_respawns = 0
+                # Reset the respawn accounting (backoff ladder AND the
+                # max-respawn circuit breaker) only once the *current* bridge
+                # has stayed healthy for WATCHDOG_HEALTHY_RESET_SECONDS. A
+                # single healthy poll between deaths must NOT forgive churn —
+                # that was exactly the bug that produced the 5s SIGKILL loops
+                # (a respawned bridge is briefly healthy once during its heavy
+                # reconnect/re-sync, which used to zero the counters).
+                if backoff_index > 0 or consecutive_respawns > 0:
+                    healthy_uptime = _time.monotonic() - bridge_started_at
+                    if healthy_uptime >= self.WATCHDOG_HEALTHY_RESET_SECONDS:
+                        logger.info(
+                            "[%s] Watchdog: bridge healthy for %.0fs (>= %ds) — "
+                            "resetting respawn backoff ladder and respawn count",
+                            self.name, healthy_uptime,
+                            self.WATCHDOG_HEALTHY_RESET_SECONDS,
+                        )
+                        backoff_index = 0
+                        consecutive_respawns = 0
                 poll_interval = min(
                     float(self.WATCHDOG_POLL_INTERVAL_MAX),
                     poll_interval + float(self.WATCHDOG_POLL_RECOVERY_STEP),
